@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS local_users (
     username TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
@@ -119,6 +120,110 @@ CREATE TABLE IF NOT EXISTS local_sessions (
     revoked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_local_sessions_user ON local_sessions (username, revoked);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+"""
+
+POSTGRES_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS shipments (
+    shipment_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    product_type TEXT NOT NULL DEFAULT '',
+    quantity TEXT NOT NULL DEFAULT '',
+    origin_port TEXT NOT NULL,
+    origin_country TEXT NOT NULL,
+    destination_port TEXT NOT NULL,
+    destination_country TEXT NOT NULL,
+    carrier TEXT NOT NULL,
+    vessel_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    eta_utc TEXT NOT NULL,
+    cargo_description TEXT NOT NULL,
+    required_temp_c TEXT NOT NULL DEFAULT '',
+    current_temp_c NUMERIC(5, 2),
+    cold_chain_status TEXT NOT NULL DEFAULT 'NOMINAL',
+    hs_code TEXT NOT NULL,
+    incoterms TEXT NOT NULL,
+    cargo_value_usd NUMERIC(14, 2) NOT NULL,
+    is_hazmat BOOLEAN NOT NULL DEFAULT FALSE,
+    hazmat_class TEXT,
+    customs_status TEXT NOT NULL,
+    risk_notes TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_shipments_tenant ON shipments (tenant_id);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_tenant_user ON conversations (tenant_id, user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    message_id BIGSERIAL PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    content TEXT NOT NULL,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_conv_messages_conv ON conversation_messages (conversation_id, message_id ASC);
+
+CREATE TABLE IF NOT EXISTS agent_state_snapshots (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state_json JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS hitl_review_queue (
+    review_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    draft_answer TEXT NOT NULL,
+    risk_reasons_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW' CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')),
+    reviewer_note TEXT NOT NULL DEFAULT '',
+    approval_token_hash TEXT NOT NULL DEFAULT '',
+    email_status TEXT NOT NULL DEFAULT 'NOT_SENT',
+    email_error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_hitl_tenant_status ON hitl_review_queue (tenant_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS local_users (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 
@@ -176,14 +281,21 @@ class DatabaseManager:
                 ):
                     if col_name not in shp_cols:
                         conn.execute(f"ALTER TABLE shipments ADD COLUMN {col_name} {col_def}")
+
+                user_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(local_users)").fetchall()
+                }
+                if "role" not in user_cols:
+                    conn.execute("ALTER TABLE local_users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
                 conn.commit()
             logger.info("Initialized SQLite schema at %s", self.sqlite_path)
         else:
-            # Verify Postgres connectivity; docker/postgres/init.sql creates roles & tables.
+            # Auto-initialize tables idempotently for managed PostgreSQL (e.g., Neon / Supabase)
             with self.write_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-            logger.info("Verified PostgreSQL connection.")
+                    cur.execute(POSTGRES_SCHEMA_SQL)
+                conn.commit()
+            logger.info("Initialized/verified PostgreSQL schema.")
 
     @contextmanager
     def write_connection(self) -> Iterator[Any]:
@@ -213,11 +325,16 @@ class DatabaseManager:
             import psycopg
             from psycopg.rows import dict_row
 
-            conn = psycopg.connect(
-                self.settings.shipment_readonly_database_url,
-                row_factory=dict_row,
+            ro_url = (self.settings.shipment_readonly_database_url or "").strip()
+            # On managed single-role Postgres free tiers (e.g., Neon), SHIPMENT_READONLY_DATABASE_URL
+            # may be left empty or equal to DATABASE_URL; enforce read-only at the session/transaction level.
+            use_ro_role = bool(ro_url and "change_me_local_ro_pw" not in ro_url) or (
+                "localhost" in ro_url and "localhost" in self.settings.database_url
             )
+            target_url = ro_url if use_ro_role else self.settings.database_url
+            conn = psycopg.connect(target_url, row_factory=dict_row)
             try:
+                conn.read_only = True
                 yield conn
             finally:
                 conn.close()

@@ -1,19 +1,29 @@
-"""Local-development user authentication & server-side session verification.
+"""JWT authentication, salted PBKDF2 password storage, and token revocation for RouteWise AI.
 
-IMPORTANT SECURITY & SCOPE NOTICE:
-- This module is strictly a **LOCAL-DEVELOPMENT DEMONSTRATION** mechanism so you
-  can test multi-user login, logout, and backend-enforced conversation isolation
-  across four fictional accounts (`user1`, `user2`, `user3`, `user4`).
-- It is **NOT** a complete production authentication system. Production deployments
-  should integrate an external Identity Provider (OIDC / OAuth2 / SSO), HTTPS-only
-  HttpOnly cookies or short-lived signed JWTs, MFA, account lockout, and PostgreSQL
-  Row-Level Security (RLS).
-- Passwords are stored in the local database ONLY as per-user salted PBKDF2-HMAC-SHA256
-  hashes (200,000 iterations) verified with `hmac.compare_digest` — never in plaintext.
-- Session tokens are stored in `local_sessions` ONLY as SHA-256 hashes.
-- The local convenience credentials file (`.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`)
-  is strictly gitignored, generated only when `APP_ENV=local`, and must NEVER be
-  committed to Git or enabled in a public deployment.
+Security design:
+- **Password storage:** Salted PBKDF2-HMAC-SHA256 (200,000 iterations, per-user random
+  16-byte salt) verified with `hmac.compare_digest`. Plaintext passwords are NEVER stored
+  in the database or committed to Git.
+- **JWT tokens (`PyJWT`, HS256):** Signed with `JWT_SECRET_KEY` (provided via platform
+  environment secrets in deployed environments, or persisted in gitignored
+  `.routewise_local/jwt_dev_secret.key` in `APP_ENV=local`).
+  - Claims: `sub` (username), `tenant_id`, `role`, `display_name`, `jti` (unique ID),
+    `iat`, `exp` (default `JWT_EXPIRE_MINUTES=120`).
+  - In non-local deployments (`APP_ENV != "local"`), startup fails fast if `JWT_SECRET_KEY`
+    is missing or shorter than 32 characters (never falls back to a hardcoded secret).
+- **Logout & revocation:** Logging out records the token's `jti` in the persistent
+  `revoked_tokens` table (PostgreSQL/SQLite) so revoked tokens are rejected immediately
+  with `HTTP 401`, even before `exp`.
+- **Demo user seeding:**
+  - In hosted deployments (`APP_ENV != "local"`): reads demo passwords from the secret
+    env var `DEMO_USER_PASSWORDS_JSON` (set in Render/hosting secrets, never in Git) and
+    NEVER exposes any credential helper panel or `/api/v1/auth/dev-accounts` endpoint.
+  - In local development (`APP_ENV=local`): generates 4 distinct test passwords for
+    `user1`–`user4`, hashes them into `local_users`, and writes gitignored
+    `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`.
+- **Honest limitations:** Suitable for an online portfolio/interview demo, NOT a full
+  enterprise IAM system (lacks MFA, password reset flows, account lockout/rate limiting,
+  refresh token rotation, and external OIDC/SSO).
 """
 
 from __future__ import annotations
@@ -22,9 +32,12 @@ import hashlib
 import hmac
 import json
 import secrets
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import jwt
 
 from routewise.config import Settings
 from routewise.observability.logging_config import get_logger
@@ -33,31 +46,32 @@ from routewise.storage.database import DatabaseManager
 logger = get_logger("routewise.auth.local_auth")
 
 PBKDF2_ITERATIONS = 200_000
+_MIN_SECRET_LEN = 32
 
 LOCAL_DEV_USER_SPECS: list[dict[str, str]] = [
     {
         "username": "user1",
-        "display_name": "User 1 — Dairy Ops (Acme)",
+        "display_name": "User 1 — Dairy Ops Admin (Acme)",
         "tenant_id": "tenant-acme",
-        "role": "ops",
+        "role": "admin",
     },
     {
         "username": "user2",
         "display_name": "User 2 — Cold-Chain QA (Acme)",
         "tenant_id": "tenant-acme",
-        "role": "qa",
+        "role": "user",
     },
     {
         "username": "user3",
         "display_name": "User 3 — Reefer Logistics (Acme)",
         "tenant_id": "tenant-acme",
-        "role": "logistics",
+        "role": "user",
     },
     {
         "username": "user4",
         "display_name": "User 4 — Trade Compliance (Globex)",
         "tenant_id": "tenant-globex",
-        "role": "compliance",
+        "role": "user",
     },
 ]
 
@@ -67,7 +81,7 @@ class InvalidCredentialsError(PermissionError):
 
 
 class SessionAuthenticationError(PermissionError):
-    """Raised when a session token is missing, invalid, revoked, or expired."""
+    """Raised when a JWT token is missing, malformed, tampered, expired, or revoked."""
 
 
 @dataclass
@@ -75,15 +89,13 @@ class AuthSession:
     username: str
     display_name: str
     tenant_id: str
+    role: str
     expires_at: str
+    jti: str = ""
 
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _hash_token(raw_token: str) -> str:
-    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def _hash_password(password: str, salt_hex: str) -> str:
@@ -97,36 +109,137 @@ def _hash_password(password: str, salt_hex: str) -> str:
 
 
 def _generate_dev_password(username: str) -> str:
-    """Generate a unique, easy-to-copy local-development test password (never a real password)."""
+    """Generate a unique local-development test password (never a real user password)."""
     suffix = secrets.token_hex(4)
     return f"DairyDev-{username}-{suffix}!"
 
 
 class LocalAuthService:
-    """Manages local-dev fictional users (salted PBKDF2 hashes) and server-side sessions."""
+    """JWT authentication service managing PBKDF2-hashed users, HS256 JWTs, and revocation."""
 
     def __init__(self, db: DatabaseManager, settings: Settings) -> None:
         self.db = db
         self.settings = settings
         self.credentials_json_path: Path = settings.resolved_local_creds_json_path()
         self.credentials_txt_path: Path = settings.resolved_local_creds_txt_path()
+        self.jwt_secret_path: Path = settings.resolved_local_jwt_secret_path()
+        self._jwt_secret: str = self._resolve_jwt_secret()
 
     @property
     def is_local_dev_env(self) -> bool:
         return self.settings.app_env.lower() == "local"
 
-    def ensure_local_dev_users(self) -> dict[str, str]:
-        """Seed the 4 fictional local-dev test accounts when running in `APP_ENV=local`.
+    def _resolve_jwt_secret(self) -> str:
+        """Load signing secret from env (`JWT_SECRET_KEY`), or generate gitignored local dev secret."""
+        env_secret = (self.settings.jwt_secret_key or "").strip()
+        if env_secret and not env_secret.lower().startswith(("your_", "change_me", "placeholder")):
+            if len(env_secret) < _MIN_SECRET_LEN and not self.is_local_dev_env:
+                raise RuntimeError(
+                    f"JWT_SECRET_KEY must be at least {_MIN_SECRET_LEN} characters in non-local environments."
+                )
+            return env_secret
 
-        Passwords are generated once per local environment, stored as salted PBKDF2 hashes
-        in `local_users`, and written to gitignored `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`
-        so the developer can easily inspect and copy them locally.
-        """
         if not self.is_local_dev_env:
-            logger.info("Skipping local-dev test user seeding because APP_ENV=%s", self.settings.app_env)
+            raise RuntimeError(
+                "JWT_SECRET_KEY must be configured in hosting environment secrets when APP_ENV != 'local'."
+            )
+
+        # Local-dev convenience: persist a random 64-char hex secret in gitignored .routewise_local/
+        if self.jwt_secret_path.exists():
+            existing = self.jwt_secret_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= _MIN_SECRET_LEN:
+                return existing
+
+        generated = secrets.token_hex(32)
+        self.jwt_secret_path.parent.mkdir(parents=True, exist_ok=True)
+        self.jwt_secret_path.write_text(generated, encoding="utf-8")
+        return generated
+
+    def _upsert_users(self, passwords_by_user: dict[str, str]) -> None:
+        now_iso = _now_utc().isoformat()
+        with self.db.write_connection() as conn:
+            for spec in LOCAL_DEV_USER_SPECS:
+                uname = spec["username"]
+                plain_pw = passwords_by_user.get(uname)
+                if not plain_pw:
+                    continue
+                existing = self.db.execute_fetchone(
+                    conn,
+                    "SELECT username, password_salt, password_hash, role FROM local_users WHERE username = %s",
+                    (uname,),
+                )
+                if existing:
+                    expected = _hash_password(plain_pw, existing["password_salt"])
+                    if not hmac.compare_digest(expected, existing["password_hash"]) or existing.get("role") != spec["role"]:
+                        salt_hex = secrets.token_hex(16)
+                        pw_hash = _hash_password(plain_pw, salt_hex)
+                        self.db.execute_write(
+                            conn,
+                            """
+                            UPDATE local_users
+                            SET display_name = %s, tenant_id = %s, role = %s,
+                                password_salt = %s, password_hash = %s
+                            WHERE username = %s
+                            """,
+                            (
+                                spec["display_name"],
+                                spec["tenant_id"],
+                                spec["role"],
+                                salt_hex,
+                                pw_hash,
+                                uname,
+                            ),
+                        )
+                else:
+                    salt_hex = secrets.token_hex(16)
+                    pw_hash = _hash_password(plain_pw, salt_hex)
+                    self.db.execute_write(
+                        conn,
+                        """
+                        INSERT INTO local_users (
+                            username, display_name, tenant_id, role,
+                            password_salt, password_hash, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            uname,
+                            spec["display_name"],
+                            spec["tenant_id"],
+                            spec["role"],
+                            salt_hex,
+                            pw_hash,
+                            now_iso,
+                        ),
+                    )
+            conn.commit()
+
+    def ensure_local_dev_users(self) -> dict[str, str]:
+        """Seed demo accounts with salted PBKDF2 hashes.
+
+        - If `DEMO_USER_PASSWORDS_JSON` is provided in hosting secrets (used for online
+          deployment), hashes those passwords into PostgreSQL without writing any file.
+        - Otherwise, if `APP_ENV=local`, generates 4 distinct local test passwords and
+          writes gitignored `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`.
+        - In non-local environments without `DEMO_USER_PASSWORDS_JSON`, does NOT create
+          default passwords (expects pre-provisioned users in PostgreSQL).
+        """
+        env_pw_json = (self.settings.demo_user_passwords_json or "").strip()
+        if env_pw_json:
+            try:
+                parsed = json.loads(env_pw_json)
+                if isinstance(parsed, dict):
+                    clean = {str(k).strip().lower(): str(v) for k, v in parsed.items() if v}
+                    self._upsert_users(clean)
+                    logger.info("Synchronized %d demo user account(s) from environment secrets.", len(clean))
+                    return {}
+            except json.JSONDecodeError:
+                logger.error("DEMO_USER_PASSWORDS_JSON is not valid JSON; skipping demo user sync.")
+                return {}
+
+        if not self.is_local_dev_env:
+            logger.info("APP_ENV=%s without DEMO_USER_PASSWORDS_JSON; skipping local dev password generation.", self.settings.app_env)
             return {}
 
-        # Load existing local-only dev passwords if present so restarts keep the same dev logins
         dev_passwords: dict[str, str] = {}
         if self.credentials_json_path.exists():
             try:
@@ -143,47 +256,7 @@ class LocalAuthService:
                 dev_passwords[uname] = _generate_dev_password(uname)
                 changed = True
 
-        # Upsert salted PBKDF2 password hashes into the database
-        now_iso = _now_utc().isoformat()
-        with self.db.write_connection() as conn:
-            for spec in LOCAL_DEV_USER_SPECS:
-                uname = spec["username"]
-                existing = self.db.execute_fetchone(
-                    conn,
-                    "SELECT username, password_salt, password_hash FROM local_users WHERE username = %s",
-                    (uname,),
-                )
-                plain_pw = dev_passwords[uname]
-                if existing:
-                    # Verify stored hash matches current local-dev password; update only if out of sync
-                    expected = _hash_password(plain_pw, existing["password_salt"])
-                    if not hmac.compare_digest(expected, existing["password_hash"]):
-                        salt_hex = secrets.token_hex(16)
-                        pw_hash = _hash_password(plain_pw, salt_hex)
-                        self.db.execute_write(
-                            conn,
-                            """
-                            UPDATE local_users
-                            SET display_name = %s, tenant_id = %s, password_salt = %s, password_hash = %s
-                            WHERE username = %s
-                            """,
-                            (spec["display_name"], spec["tenant_id"], salt_hex, pw_hash, uname),
-                        )
-                else:
-                    salt_hex = secrets.token_hex(16)
-                    pw_hash = _hash_password(plain_pw, salt_hex)
-                    self.db.execute_write(
-                        conn,
-                        """
-                        INSERT INTO local_users (
-                            username, display_name, tenant_id, password_salt, password_hash, created_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s)
-                        """,
-                        (uname, spec["display_name"], spec["tenant_id"], salt_hex, pw_hash, now_iso),
-                    )
-            conn.commit()
-
-        # Persist gitignored local-only credential helper files (never committed)
+        self._upsert_users(dev_passwords)
         if changed or not self.credentials_json_path.exists() or not self.credentials_txt_path.exists():
             self._write_local_credentials_files(dev_passwords)
 
@@ -200,9 +273,9 @@ class LocalAuthService:
             "DO NOT COMMIT THIS FILE TO GITHUB. DO NOT ENABLE IN PUBLIC DEPLOYMENTS.",
             "=========================================================================",
             "",
-            "These four fictional accounts are strictly for local conversation-isolation",
-            "testing. Passwords are stored in the local database as salted PBKDF2-SHA256",
-            "hashes (200,000 iterations).",
+            "These four fictional accounts are for testing JWT login and per-user",
+            "conversation isolation locally. Passwords are stored in the database as",
+            "salted PBKDF2-SHA256 hashes (200,000 iterations).",
             "",
         ]
         for spec in LOCAL_DEV_USER_SPECS:
@@ -211,35 +284,62 @@ class LocalAuthService:
                 f"Username : {uname}\n"
                 f"Password : {dev_passwords[uname]}\n"
                 f"Account  : {spec['display_name']}\n"
-                f"Tenant   : {spec['tenant_id']}\n"
+                f"Tenant   : {spec['tenant_id']} | Role: {spec['role']}\n"
                 "-------------------------------------------------------------------------"
             )
         self.credentials_txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def list_dev_accounts(self) -> list[dict[str, str]]:
-        """Return non-sensitive user metadata (never passwords) for the local login selector."""
+        """Return non-sensitive user metadata ONLY when `APP_ENV=local` (never passwords)."""
         if not self.is_local_dev_env:
             return []
         with self.db.write_connection() as conn:
             rows = self.db.execute_fetchall(
                 conn,
-                """
-                SELECT username, display_name, tenant_id
-                FROM local_users
-                ORDER BY username ASC
-                """,
+                "SELECT username, display_name, tenant_id, role FROM local_users ORDER BY username ASC",
             )
         return [
             {
                 "username": r["username"],
                 "display_name": r["display_name"],
                 "tenant_id": r["tenant_id"],
+                "role": r.get("role", "user"),
             }
             for r in rows
         ]
 
+    def _issue_jwt(
+        self,
+        username: str,
+        display_name: str,
+        tenant_id: str,
+        role: str,
+        expires_delta: timedelta | None = None,
+    ) -> tuple[str, AuthSession]:
+        now = _now_utc()
+        exp = now + (expires_delta if expires_delta is not None else timedelta(minutes=self.settings.jwt_expire_minutes))
+        jti = uuid.uuid4().hex
+        payload = {
+            "sub": username,
+            "tenant_id": tenant_id,
+            "role": role,
+            "display_name": display_name,
+            "jti": jti,
+            "iat": int(now.timestamp()),
+            "exp": int(exp.timestamp()),
+        }
+        token = jwt.encode(payload, self._jwt_secret, algorithm=self.settings.jwt_algorithm)
+        return token, AuthSession(
+            username=username,
+            display_name=display_name,
+            tenant_id=tenant_id,
+            role=role,
+            expires_at=exp.isoformat(),
+            jti=jti,
+        )
+
     def login(self, username: str, password: str) -> tuple[str, AuthSession]:
-        """Verify salted PBKDF2 password hash and create a server-side local session."""
+        """Verify salted PBKDF2 password hash and issue a signed HS256 JWT."""
         cleaned_user = (username or "").strip().lower()
         if not cleaned_user or not password:
             raise InvalidCredentialsError("Username and password are required.")
@@ -248,123 +348,113 @@ class LocalAuthService:
             row = self.db.execute_fetchone(
                 conn,
                 """
-                SELECT username, display_name, tenant_id, password_salt, password_hash
+                SELECT username, display_name, tenant_id, role, password_salt, password_hash
                 FROM local_users
                 WHERE username = %s
                 """,
                 (cleaned_user,),
             )
-            if not row:
-                raise InvalidCredentialsError("Invalid username or password.")
+        if not row:
+            raise InvalidCredentialsError("Invalid username or password.")
 
-            computed = _hash_password(password, row["password_salt"])
-            if not hmac.compare_digest(computed, row["password_hash"]):
-                raise InvalidCredentialsError("Invalid username or password.")
+        computed = _hash_password(password, row["password_salt"])
+        if not hmac.compare_digest(computed, row["password_hash"]):
+            raise InvalidCredentialsError("Invalid username or password.")
 
-            raw_token = secrets.token_urlsafe(32)
-            token_hash = _hash_token(raw_token)
-            now = _now_utc()
-            expires = now + timedelta(hours=self.settings.local_session_ttl_hours)
-
-            self.db.execute_write(
-                conn,
-                """
-                INSERT INTO local_sessions (
-                    session_token_hash, username, tenant_id, created_at, expires_at, revoked
-                ) VALUES (%s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    token_hash,
-                    row["username"],
-                    row["tenant_id"],
-                    now.isoformat(),
-                    expires.isoformat(),
-                    False if self.db.backend == "postgresql" else 0,
-                ),
-            )
-            conn.commit()
-
-        logger.info(
-            "Local dev session created for user=%s tenant=%s",
-            row["username"],
-            row["tenant_id"],
-            extra={"user_id": row["username"], "tenant_id": row["tenant_id"], "event": "local_login"},
-        )
-        return raw_token, AuthSession(
+        token, sess = self._issue_jwt(
             username=row["username"],
             display_name=row["display_name"],
             tenant_id=row["tenant_id"],
-            expires_at=expires.isoformat(),
+            role=row.get("role") or "user",
         )
+        logger.info(
+            "JWT issued for user=%s tenant=%s role=%s",
+            sess.username,
+            sess.tenant_id,
+            sess.role,
+            extra={"user_id": sess.username, "tenant_id": sess.tenant_id, "event": "jwt_login"},
+        )
+        return token, sess
+
+    def _is_jti_revoked(self, jti: str) -> bool:
+        if not jti:
+            return True
+        with self.db.write_connection() as conn:
+            row = self.db.execute_fetchone(
+                conn,
+                "SELECT jti FROM revoked_tokens WHERE jti = %s",
+                (jti,),
+            )
+        return row is not None
 
     def verify_session(self, raw_token: str | None) -> AuthSession:
-        """Verify a session token against `local_sessions` (exists, unrevoked, unexpired)."""
+        """Verify HS256 JWT signature, expiry (`exp`), required claims, and revocation list."""
         token = (raw_token or "").strip()
         if not token:
             raise SessionAuthenticationError("Authentication required. Please sign in.")
 
-        token_hash = _hash_token(token)
-        with self.db.write_connection() as conn:
-            row = self.db.execute_fetchone(
-                conn,
-                """
-                SELECT s.username, s.tenant_id, s.expires_at, s.revoked, u.display_name
-                FROM local_sessions s
-                JOIN local_users u ON u.username = s.username
-                WHERE s.session_token_hash = %s
-                """,
-                (token_hash,),
-            )
-        if not row or bool(row["revoked"]):
-            raise SessionAuthenticationError("Session is invalid or has been logged out. Please sign in again.")
-
         try:
-            exp_dt = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
-        except ValueError:
-            raise SessionAuthenticationError("Invalid session expiration timestamp.")
-        if exp_dt <= _now_utc():
-            raise SessionAuthenticationError("Session expired. Please sign in again.")
+            claims = jwt.decode(
+                token,
+                self._jwt_secret,
+                algorithms=[self.settings.jwt_algorithm],
+                options={"require": ["sub", "tenant_id", "exp", "jti"]},
+            )
+        except jwt.ExpiredSignatureError as exc:
+            raise SessionAuthenticationError("Your session has expired. Please sign in again.") from exc
+        except jwt.InvalidTokenError as exc:
+            raise SessionAuthenticationError("Invalid authentication token. Please sign in again.") from exc
 
+        jti = str(claims.get("jti", ""))
+        if self._is_jti_revoked(jti):
+            raise SessionAuthenticationError("Session has been logged out. Please sign in again.")
+
+        exp_ts = int(claims["exp"])
+        exp_iso = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat()
         return AuthSession(
-            username=row["username"],
-            display_name=row["display_name"],
-            tenant_id=row["tenant_id"],
-            expires_at=str(row["expires_at"]),
+            username=str(claims["sub"]),
+            display_name=str(claims.get("display_name") or claims["sub"]),
+            tenant_id=str(claims["tenant_id"]),
+            role=str(claims.get("role") or "user"),
+            expires_at=exp_iso,
+            jti=jti,
         )
 
     def logout(self, raw_token: str | None) -> bool:
-        """Revoke an active session token so it can no longer be used."""
+        """Revoke a JWT by persisting its `jti` in `revoked_tokens`."""
         token = (raw_token or "").strip()
         if not token:
             return False
-        token_hash = _hash_token(token)
+        try:
+            claims = jwt.decode(
+                token,
+                self._jwt_secret,
+                algorithms=[self.settings.jwt_algorithm],
+                options={"verify_exp": False},
+            )
+        except jwt.InvalidTokenError:
+            return False
+
+        jti = str(claims.get("jti") or "")
+        username = str(claims.get("sub") or "unknown")
+        if not jti:
+            return False
+        exp_ts = claims.get("exp")
+        exp_iso = (
+            datetime.fromtimestamp(int(exp_ts), tz=timezone.utc).isoformat()
+            if exp_ts
+            else _now_utc().isoformat()
+        )
+        now_iso = _now_utc().isoformat()
         with self.db.write_connection() as conn:
-            updated = self.db.execute_write(
+            self.db.execute_write(
                 conn,
-                "UPDATE local_sessions SET revoked = %s WHERE session_token_hash = %s",
-                (True if self.db.backend == "postgresql" else 1, token_hash),
+                """
+                INSERT INTO revoked_tokens (jti, username, expires_at, revoked_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (jti) DO NOTHING
+                """,
+                (jti, username, exp_iso, now_iso),
             )
             conn.commit()
-        return updated > 0
-
-    def get_dev_credentials_for_local_display(self) -> list[dict[str, str]]:
-        """Read local-only dev credentials for the clearly labelled local-dev panel (APP_ENV=local only)."""
-        if not self.is_local_dev_env or not self.credentials_json_path.exists():
-            return []
-        try:
-            raw = json.loads(self.credentials_json_path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        items: list[dict[str, str]] = []
-        for spec in LOCAL_DEV_USER_SPECS:
-            uname = spec["username"]
-            if uname in raw:
-                items.append(
-                    {
-                        "username": uname,
-                        "password": str(raw[uname]),
-                        "display_name": spec["display_name"],
-                        "tenant_id": spec["tenant_id"],
-                    }
-                )
-        return items
+        return True

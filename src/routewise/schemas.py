@@ -181,13 +181,15 @@ class AuthUserResponse(BaseModel):
     username: str
     display_name: str
     tenant_id: str
+    role: str = "user"
     expires_at: str
 
 
 class LoginResponse(BaseModel):
     session_token: str
+    token_type: str = "bearer"
     user: AuthUserResponse
     notice: str = (
-        "LOCAL DEVELOPMENT ONLY: This local session is for testing per-user conversation "
-        "isolation on your machine and is NOT a complete production authentication system."
+        "DEMO AUTHENTICATION: Signed HS256 JWT session for demo user isolation; "
+        "not a full enterprise IAM/SSO deployment."
     )

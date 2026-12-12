@@ -42,6 +42,7 @@ def test_settings(tmp_path: Path) -> Settings:
         local_auth_required=True,
         local_creds_json_path=str(tmp_path / "local_dev_credentials.json"),
         local_creds_txt_path=str(tmp_path / "LOCAL_DEV_TEST_CREDENTIALS.txt"),
+        local_jwt_secret_path=str(tmp_path / "jwt_dev_secret.key"),
     )
 
 

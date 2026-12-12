@@ -16,9 +16,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Install Python dependencies first for better layer caching
-COPY requirements.txt pyproject.toml ./
+COPY requirements.txt requirements-backend.txt pyproject.toml ./
 RUN pip install --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir -r requirements-backend.txt
 
 # Copy application source, fictional sample datasets, scripts, and eval code
 COPY src/ ./src/
@@ -36,19 +36,20 @@ RUN python scripts/generate_sample_docs.py \
 USER routewise
 
 # ------------------------------------------------------------------------------
-# Target 1: FastAPI Backend
-# ------------------------------------------------------------------------------
-FROM base AS backend
-EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
-
-# ------------------------------------------------------------------------------
-# Target 2: Streamlit Frontend
+# Target 1: Streamlit Frontend (optional container build)
 # ------------------------------------------------------------------------------
 FROM base AS frontend
 EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)" || exit 1
 CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+
+# ------------------------------------------------------------------------------
+# Target 2 (Default): FastAPI Backend (respects Render's dynamic $PORT)
+# ------------------------------------------------------------------------------
+FROM base AS backend
+ENV PORT=8000
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3)" || exit 1
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

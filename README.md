@@ -167,9 +167,11 @@ Document processing is strictly separated into **offline ingestion** and **onlin
 
 ## 7. Security and Human Review
 
-- **Local-Development Login vs. Production Auth:**
-  - When `APP_ENV=local`, RouteWise seeds four fictional test accounts (`user1`, `user2`, `user3`, `user4`) with distinct generated test passwords stored in `local_users` as per-user salted **PBKDF2-HMAC-SHA256** hashes (200,000 iterations) and writes a clearly labelled, **gitignored** local reference file at `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt` (also shown in a local-dev-only panel on the login screen when `APP_ENV=local`).
-  - **Honest limitations:** This local login is strictly a **local-development demonstration feature** for testing session-backed conversation isolation — it is **NOT** a complete production authentication system and must NOT be enabled in public deployments. Production deployments require an external Identity Provider (**OIDC / OAuth2 / SSO**), HTTPS-only HttpOnly cookies or short-lived signed JWTs, MFA, lockout/rate limiting, RBAC, and **PostgreSQL Row-Level Security (RLS)**.
+- **JWT Authentication & Security Limitations:**
+  - RouteWise uses signed **HS256 JWTs (`PyJWT`)** with `sub` (`username`), `tenant_id`, `role`, `jti`, `iat`, and `exp` (`JWT_EXPIRE_MINUTES=120`), plus a persistent `revoked_tokens` table so logging out immediately invalidates tokens before expiry.
+  - Four demo accounts (`user1` [admin, `tenant-acme`], `user2`, `user3` [`tenant-acme`], `user4` [`tenant-globex`]) have passwords stored ONLY as per-user salted **PBKDF2-HMAC-SHA256** hashes (200,000 iterations) in PostgreSQL/SQLite.
+  - **Local vs. Online behavior:** When `APP_ENV=local`, a local-only gitignored file `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt` and login helper panel are available. When `APP_ENV=production` (online deployment), `JWT_SECRET_KEY` (≥32 chars) is required from platform secrets (fail-fast if missing), demo passwords come from `DEMO_USER_PASSWORDS_JSON` in Render Secrets, `/api/v1/auth/dev-accounts` returns `404`, no passwords are ever displayed, and **Developer / Admin View** is restricted to `role == "admin"` (`user1`).
+  - **Remaining demo security limitations:** Suitable for an online portfolio/interview demo, NOT full enterprise IAM — lacks MFA, self-service password reset, login rate-limiting/lockout, short-lived refresh-token rotation, and external OIDC/SSO + PostgreSQL Row-Level Security (RLS).
 - **Read-Only Shipment Tool:** Enforced at the database engine level (`?mode=ro` + `PRAGMA query_only=ON` in SQLite; `routewise_readonly` role in PostgreSQL)—never relying solely on LLM prompts.
 - **Input & Output Guardrails ([src/routewise/security/guardrails.py](src/routewise/security/guardrails.py)):**
   - **Input checks (`guardrail_in`):** Length/empty checks, identifier validation (`^[A-Za-z0-9_-]{1,64}$`), heuristic blocking of prompt-injection overrides, secret exfiltration, SQL write commands (`DROP`/`DELETE`/`UPDATE`), and cross-tenant probes, plus PII/secret redaction (`gsk_...`, `sk-...`, `lsv2_...`, `AKIA...`, emails, SSNs, phone/card numbers).
@@ -313,7 +315,9 @@ All **43 unit and integration tests** run offline with zero API keys and verify 
 # 1. Create and activate Python 3.11+ virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+# Install full backend + frontend + tests + RAGAS dependencies locally
+# (Root `requirements.txt` stays lean for Streamlit Community Cloud)
+pip install -r requirements-dev.txt
 
 # 2. Create local .env (gitignored — never commit!)
 Copy-Item .env.example .env
@@ -331,6 +335,30 @@ uvicorn main:app --reload --host 127.0.0.1 --port 8000
 streamlit run app.py
 # Open http://127.0.0.1:8501 in your browser
 ```
+
+### Free Online Demo Deployment Guide (Streamlit Cloud + Render + Neon — Zero Credit Card)
+
+Because RouteWise has a **separate Streamlit frontend** and **FastAPI backend**, deploying `app.py` alone to Streamlit Community Cloud will NOT run the backend or database. The recommended \$0-cost online architecture splits the layers cleanly:
+
+| Component | Recommended Free Host | Persistence & Notes |
+| :--- | :--- | :--- |
+| **Streamlit Frontend (`app.py`)** | **Streamlit Community Cloud** (Free, no credit card) | Installs lean root `requirements.txt` (`streamlit`, `httpx`); reads `API_BASE_URL` & `APP_ENV=production` from Streamlit Secrets. |
+| **FastAPI Backend (`main.py`)** | **Render Free Web Service** via [render.yaml](render.yaml) + [Dockerfile](Dockerfile) (Free, 750 hrs/mo, 512 MB RAM, no credit card) | Sleeps after 15 min idle (~30–60s cold start). Emits SSE `: keep-alive` pings every 15s for reliable streaming. |
+| **Shipments, Conversations, Agent State, HITL, Users & Revoked JWTs** | **Neon Serverless PostgreSQL** (Free, 1 GB storage, 100 CU-hrs/mo, no credit card) | **Persistent** across container restarts; tables auto-initialize on FastAPI startup (`POSTGRES_SCHEMA_SQL`). |
+| **Compliance PDF RAG Index** | In-container `LocalHybridVectorStore` | 4 fictional dairy PDFs are in Git (`data/compliance_docs/`); auto-indexed in `<0.5s` on every backend startup. |
+| **Semantic Cache** | In-memory (`CACHE_BACKEND=memory`) or optional **Upstash Redis Free Tier** | In-memory resets on backend sleep/restart; optional Upstash `REDIS_URL` persists across restarts. |
+| **LLM & Monitoring** | **Groq Free Tier** + optional **LangSmith Free Developer Plan** | API keys entered ONLY in Render Environment Secrets (never GitHub). |
+| **Weather, Web Search & HITL Email** | Mock / Simulated by default (clearly labelled) | Optional free `open_meteo` weather (no key), optional Tavily, optional free Gmail SMTP via Render Secrets. |
+
+**Step-by-step free online deployment:**
+1. **Create Free Persistent Postgres on Neon** (`https://neon.tech`, GitHub sign-in, no credit card) → create project `routewise-ai` → copy the `postgresql://...?sslmode=require` connection string.
+2. **Deploy FastAPI Backend on Render** (`https://render.com`, GitHub sign-in, no credit card) → **New + → Blueprint** → select this GitHub repo (`render.yaml` is auto-detected) → enter your secrets in Render's dashboard (`DATABASE_URL`, `GROQ_API_KEY`, `DEMO_USER_PASSWORDS_JSON`, optional `LANGSMITH_API_KEY`; Render auto-generates `JWT_SECRET_KEY`). Copy your backend URL (e.g., `https://routewise-ai-backend.onrender.com`) and verify `GET /health`.
+3. **Deploy Streamlit Frontend on Streamlit Community Cloud** (`https://share.streamlit.io`, GitHub sign-in, no credit card) → **Create app** → select this repo, branch `main`, main file `app.py` → under **Advanced settings → Secrets**, paste:
+   ```toml
+   API_BASE_URL = "https://routewise-ai-backend.onrender.com"
+   APP_ENV = "production"
+   ```
+   Then set `FRONTEND_BASE_URL` on Render to your new `https://<your-app>.streamlit.app` URL so HITL review links point to your live app.
 
 ### What Requires Downloads, Internet, or Credentials
 

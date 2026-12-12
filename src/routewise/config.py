@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"
+    cors_allow_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
+    cors_allow_origin_regex: str = r"^https://.*\.streamlit\.app$"
 
     # Storage: sqlite (zero-Docker quickstart) or postgresql (Docker Compose)
     storage_backend: Literal["sqlite", "postgresql"] = "sqlite"
@@ -117,11 +119,25 @@ class Settings(BaseSettings):
     frontend_base_url: str = "http://127.0.0.1:8501"
     simulated_email_log_path: str = ".routewise_local/simulated_emails.jsonl"
 
-    # Local-development demonstration authentication & server-side sessions (NOT production auth)
+    # JWT Authentication & Demo Users (local + hosted demo; NOT enterprise SSO)
     local_auth_required: bool = True
+    jwt_secret_key: str = ""
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = Field(default=120, ge=1, le=10080)
     local_session_ttl_hours: int = Field(default=12, ge=1, le=168)
+    # Optional JSON map {"user1": "...", "user2": "...", "user3": "...", "user4": "..."}
+    # set via hosting platform secrets for online deployments (never committed to Git).
+    demo_user_passwords_json: str = ""
     local_creds_json_path: str = ".routewise_local/local_dev_credentials.json"
     local_creds_txt_path: str = ".routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt"
+    local_jwt_secret_path: str = ".routewise_local/jwt_dev_secret.key"
+
+    def resolved_local_jwt_secret_path(self) -> Path:
+        p = Path(self.local_jwt_secret_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    def parsed_cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
 
     def resolved_local_creds_json_path(self) -> Path:
         p = Path(self.local_creds_json_path)

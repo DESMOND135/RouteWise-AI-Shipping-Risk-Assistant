@@ -86,9 +86,11 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         lifespan=lifespan,
     )
 
+    cfg_for_cors = settings or Settings()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:8501", "http://127.0.0.1:8501"],
+        allow_origins=cfg_for_cors.parsed_cors_origins(),
+        allow_origin_regex=cfg_for_cors.cors_allow_origin_regex or None,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -179,6 +181,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 username=sess.username,
                 display_name=sess.display_name,
                 tenant_id=sess.tenant_id,
+                role=sess.role,
                 expires_at=sess.expires_at,
             ),
         )
@@ -191,6 +194,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             username=sess.username,
             display_name=sess.display_name,
             tenant_id=sess.tenant_id,
+            role=sess.role,
             expires_at=sess.expires_at,
         )
 
@@ -234,11 +238,12 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             ),
             "local_auth": ComponentHealth(
                 status="ok",
-                backend="local_dev_sessions",
+                backend="jwt_hs256",
                 details=(
-                    "Local-dev session auth required (NOT production auth)"
+                    f"JWT ({c.settings.jwt_algorithm}, exp={c.settings.jwt_expire_minutes}m) "
+                    "with PBKDF2 passwords & DB revocation"
                     if c.settings.local_auth_required
-                    else "Optional local-dev session auth"
+                    else "Optional JWT authentication"
                 ),
             ),
             "langsmith": ComponentHealth(
@@ -301,7 +306,13 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             producer_task = asyncio.create_task(asyncio.to_thread(_producer))
             try:
                 while True:
-                    item = await queue.get()
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        # Periodic SSE comment prevents free-tier reverse proxies (e.g. Render)
+                        # from closing idle streaming connections during slower model calls.
+                        yield ": keep-alive\n\n"
+                        continue
                     if item is None:
                         break
                     event_name, data = item

@@ -107,26 +107,23 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
 
 CREATE INDEX IF NOT EXISTS idx_hitl_tenant_status ON hitl_review_queue (tenant_id, status, created_at DESC);
 
--- 5b. Local-development users (salted PBKDF2-SHA256 hashes) & server-side sessions
+-- 5b. Demo users (salted PBKDF2-SHA256 hashes) & revoked JWT tracking
 CREATE TABLE IF NOT EXISTS local_users (
     username TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS local_sessions (
-    session_token_hash TEXT PRIMARY KEY,
-    username TEXT NOT NULL REFERENCES local_users(username) ON DELETE CASCADE,
-    tenant_id TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE
+    revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
-CREATE INDEX IF NOT EXISTS idx_local_sessions_user ON local_sessions (username, revoked);
 
 -- 6. Strictly enforce read-only permissions for `routewise_readonly`
 REVOKE ALL ON DATABASE routewise FROM routewise_readonly;

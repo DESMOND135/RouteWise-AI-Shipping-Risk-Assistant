@@ -27,8 +27,19 @@ from typing import Any
 import httpx
 import streamlit as st
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-APP_ENV = os.getenv("APP_ENV", "local").strip().lower()
+
+def _read_config(key: str, default: str) -> str:
+    """Read config from Streamlit Secrets (Community Cloud) first, then environment variables."""
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+API_BASE_URL = _read_config("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+APP_ENV = _read_config("APP_ENV", "local").lower()
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESULTS_DIR = PROJECT_ROOT / "eval" / "results"
 LOCAL_CREDS_TXT_PATH = PROJECT_ROOT / ".routewise_local" / "LOCAL_DEV_TEST_CREDENTIALS.txt"
@@ -79,7 +90,7 @@ def _get_json(
     token: str | None = None,
 ) -> Any | None:
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=20.0) as client:
             resp = client.get(
                 f"{API_BASE_URL}{path}",
                 params=params,
@@ -101,7 +112,7 @@ def _post_json(
     params: dict[str, Any] | None = None,
     token: str | None = None,
 ) -> tuple[int, Any]:
-    with httpx.Client(timeout=45.0) as client:
+    with httpx.Client(timeout=65.0) as client:
         resp = client.post(
             f"{API_BASE_URL}{path}",
             json=payload,
@@ -123,7 +134,7 @@ def _stream_chat(payload: dict[str, Any], placeholder, token: str) -> dict[str, 
     final_data: dict[str, Any] | None = None
     current_event = "message"
 
-    with httpx.Client(timeout=60.0) as client:
+    with httpx.Client(timeout=90.0) as client:
         with client.stream(
             "POST",
             f"{API_BASE_URL}/api/v1/chat/stream",
@@ -145,7 +156,7 @@ def _stream_chat(payload: dict[str, Any], placeholder, token: str) -> dict[str, 
                 if raw_line is None:
                     continue
                 line = raw_line.strip()
-                if not line:
+                if not line or line.startswith(":"):
                     continue
                 if line.startswith("event:"):
                     current_event = line.split(":", 1)[1].strip()
@@ -227,52 +238,77 @@ def _ensure_authenticated_chat_state(tenant_id: str, username: str, token: str) 
 
 
 def _render_local_login_screen() -> None:
-    """Render the local-development login gate before opening the chatbot."""
-    st.title("RouteWise AI — Local-Development Sign In")
+    """Render the JWT login gate before opening the chatbot.
+
+    - When `APP_ENV=local`, displays the local-dev account picker and gitignored
+      local credentials helper panel.
+    - When `APP_ENV != local` (online deployment), shows ONLY a clean username +
+      password login screen with zero exposed passwords or account lists.
+    """
+    is_local = APP_ENV == "local"
+    st.title("RouteWise AI — Sign In")
     st.caption(
-        "Maritime Dairy Cold-Chain Risk Assistant — Sign in with one of the four fictional "
-        "local test accounts (`user1`–`user4`) to open your private conversation workspace."
+        "Maritime Dairy Cold-Chain Risk Assistant — Sign in with your assigned demo account "
+        "to access your private conversation workspace."
     )
-    st.warning(
-        "**LOCAL DEVELOPMENT ONLY:** This demonstration login exists solely to test "
-        "per-user session and conversation isolation locally. It is **not** a complete "
-        "production authentication system and must not be enabled in a public deployment."
-    )
+    if is_local:
+        st.warning(
+            "**LOCAL DEVELOPMENT MODE:** Local-dev credential helper is visible only when "
+            "`APP_ENV=local` and is disabled in online deployments."
+        )
 
-    accounts_resp = _get_json("/api/v1/auth/dev-accounts", token="")
-    accounts = (
-        accounts_resp.get("accounts")
-        if isinstance(accounts_resp, dict) and accounts_resp.get("accounts")
-        else DEFAULT_DEV_ACCOUNTS
-    )
-    labels = {
-        f"{a['username']} — {a['display_name']} ({a['tenant_id']})": a["username"]
-        for a in accounts
-    }
-
-    col_form, col_creds = st.columns([1.2, 1.0], gap="large")
+    if is_local:
+        accounts_resp = _get_json("/api/v1/auth/dev-accounts", token="")
+        accounts = (
+            accounts_resp.get("accounts")
+            if isinstance(accounts_resp, dict) and accounts_resp.get("accounts")
+            else DEFAULT_DEV_ACCOUNTS
+        )
+        labels = {
+            f"{a['username']} — {a['display_name']} ({a['tenant_id']})": a["username"]
+            for a in accounts
+        }
+        col_form, col_creds = st.columns([1.2, 1.0], gap="large")
+    else:
+        accounts = []
+        labels = {}
+        col_form = st.container()
+        col_creds = None
 
     with col_form:
         st.subheader("Sign In")
-        selected_label = st.selectbox(
-            "Select Local Test User",
-            list(labels.keys()),
-            index=0,
-            key="login_user_picker",
-        )
-        picked_username = labels[selected_label]
+        if is_local:
+            selected_label = st.selectbox(
+                "Select Local Test User",
+                list(labels.keys()),
+                index=0,
+                key="login_user_picker",
+            )
+            picked_username = labels[selected_label]
+            username_input = st.text_input(
+                "Username",
+                value=picked_username,
+                key=f"login_username_{picked_username}",
+            )
+            password_input = st.text_input(
+                "Password",
+                type="password",
+                placeholder="Paste the local test password for this user",
+                key=f"login_password_{picked_username}",
+            )
+        else:
+            username_input = st.text_input(
+                "Username",
+                placeholder="e.g., user1",
+                key="login_username_hosted",
+            )
+            password_input = st.text_input(
+                "Password",
+                type="password",
+                placeholder="Enter your demo password",
+                key="login_password_hosted",
+            )
 
-        username_input = st.text_input(
-            "Username",
-            value=picked_username,
-            key=f"login_username_{picked_username}",
-        )
-        password_input = st.text_input(
-            "Password",
-            type="password",
-            placeholder="Paste the local test password for this user",
-            key=f"login_password_{picked_username}",
-        )
         submitted = st.button(
             "Sign In",
             key="local_login_submit",
@@ -289,8 +325,8 @@ def _render_local_login_screen() -> None:
                 )
             except Exception:
                 st.error(
-                    f"Unable to reach the RouteWise backend at `{API_BASE_URL}`. "
-                    "Please verify FastAPI is running."
+                    "Unable to reach the RouteWise backend service. If the hosted backend is "
+                    "waking up from idle sleep, please wait ~30 seconds and try again."
                 )
                 return
 
@@ -303,6 +339,7 @@ def _render_local_login_screen() -> None:
                     "username": user_info["username"],
                     "display_name": user_info["display_name"],
                     "tenant_id": user_info["tenant_id"],
+                    "role": user_info.get("role", "user"),
                     "expires_at": user_info["expires_at"],
                 }
                 _ensure_authenticated_chat_state(
@@ -314,12 +351,12 @@ def _render_local_login_screen() -> None:
             else:
                 st.error(body.get("detail", "Invalid username or password."))
 
-    with col_creds:
-        if APP_ENV == "local":
+    if is_local and col_creds is not None:
+        with col_creds:
             st.subheader("Local-Development Test Credentials")
             st.caption(
                 "**DEVELOPMENT-ONLY PANEL** (disabled outside `APP_ENV=local`). "
-                "Passwords are stored hashed in the local DB and saved locally in the "
+                "Passwords are stored hashed in the database and saved locally in the "
                 "gitignored file `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`."
             )
             with st.expander("Show local test usernames & passwords (copy here)", expanded=True):
@@ -882,6 +919,7 @@ def main() -> None:
     username: str = auth_sess["username"]
     display_name: str = auth_sess.get("display_name", username)
     tenant_id: str = auth_sess["tenant_id"]
+    user_role: str = auth_sess.get("role", "user")
 
     # Guarantee visible chat state strictly matches the signed-in user
     _ensure_authenticated_chat_state(tenant_id=tenant_id, username=username, token=session_token)
@@ -940,7 +978,8 @@ def main() -> None:
                     st.rerun()
 
         st.divider()
-        dev_mode = st.toggle("Developer / Admin View", value=False)
+        can_view_dev = APP_ENV == "local" or user_role == "admin"
+        dev_mode = st.toggle("Developer / Admin View", value=False) if can_view_dev else False
 
         use_streaming = True
         bypass_cache = False

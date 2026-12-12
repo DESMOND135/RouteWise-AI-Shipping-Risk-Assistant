@@ -1,0 +1,64 @@
+# ==============================================================================
+# RouteWise AI — Render Free Web Service Blueprint (FastAPI Backend)
+# ==============================================================================
+# Zero credit card required on Render Free Tier (750 hrs/mo, 512 MB RAM; sleeps
+# after 15 minutes of inactivity and wakes in ~30-60s).
+#
+# All secrets (`sync: false`) are entered ONLY in the Render dashboard — NEVER
+# committed to GitHub!
+# ==============================================================================
+
+services:
+  - type: web
+    name: routewise-ai-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: STORAGE_BACKEND
+        value: postgresql
+      - key: DATABASE_URL
+        sync: false # Paste Neon Free Tier PostgreSQL connection string (sslmode=require)
+      - key: VECTOR_STORE_BACKEND
+        value: local
+      - key: EMBEDDING_PROVIDER
+        value: hashing
+      - key: CACHE_BACKEND
+        value: memory # Switch to "redis" + set REDIS_URL if adding Upstash Redis Free Tier
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false # Paste your Groq Free Tier API key in Render dashboard
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: WEATHER_PROVIDER
+        value: mock # Optional: set to "open_meteo" for free live port weather (no key)
+      - key: WEB_SEARCH_PROVIDER
+        value: mock # Optional: set to "tavily" + add TAVILY_API_KEY
+      - key: LOCAL_AUTH_REQUIRED
+        value: "true"
+      - key: JWT_SECRET_KEY
+        generateValue: true # Render generates a secure random signing secret automatically
+      - key: JWT_EXPIRE_MINUTES
+        value: "120"
+      - key: DEMO_USER_PASSWORDS_JSON
+        sync: false # JSON map {"user1":"...","user2":"...","user3":"...","user4":"..."}
+      - key: LANGSMITH_TRACING
+        value: "false" # Set to "true" + add LANGSMITH_API_KEY to enable tracing
+      - key: LANGSMITH_API_KEY
+        sync: false
+      - key: LANGSMITH_PROJECT
+        value: routewise-ai-demo
+      - key: LANGSMITH_SCRUB_PII
+        value: "true"
+      - key: EMAIL_PROVIDER
+        value: simulated # Optional: set to "smtp" + Gmail App Password for real emails
+      - key: FRONTEND_BASE_URL
+        sync: false # Set to your Streamlit Community Cloud URL e.g. https://your-app.streamlit.app
+      - key: CORS_ALLOW_ORIGIN_REGEX
+        value: "^https://.*\\.streamlit\\.app$"

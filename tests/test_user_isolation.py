@@ -178,13 +178,92 @@ def test_four_users_full_api_isolation_spoof_rejection_and_logout(api_client):
     assert r_u2_same_q.status_code == 200
     assert r_u2_same_q.json()["cache_status"] == "MISS"
 
-    # Logging out revokes user1's session token so subsequent calls return 401
+    # Logging out revokes user1's JWT so subsequent calls return 401
     u1_hdrs = {"Authorization": f"Bearer {tokens['user1']}"}
     lo = api_client.post("/api/v1/auth/logout", headers=u1_hdrs)
     assert lo.status_code == 200
     assert lo.json()["session_revoked"] is True
     assert api_client.get("/api/v1/auth/me", headers=u1_hdrs).status_code == 401
     assert api_client.get("/api/v1/conversations", headers=u1_hdrs).status_code == 401
+
+
+def test_jwt_expiry_tampered_signature_and_production_mode_safety(tmp_path):
+    """Verify expired JWTs, tampered JWTs, fail-fast missing secret, and hidden dev endpoints."""
+    import json
+    from datetime import timedelta
+
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from routewise.api.routes import create_app
+    from routewise.config import Settings
+
+    # 1. Production mode without JWT_SECRET_KEY must fail fast
+    bad_prod = Settings(
+        app_env="production",
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "bad_prod.db"),
+        vector_store_backend="local",
+        local_vector_index_path=str(tmp_path / "bad_prod_vec.json"),
+        jwt_secret_key="",
+    )
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY"):
+        with TestClient(create_app(settings=bad_prod, auto_bootstrap=True)):
+            pass
+
+    # 2. Production mode with explicit JWT_SECRET_KEY + DEMO_USER_PASSWORDS_JSON works cleanly
+    demo_pws = {
+        "user1": "DemoOnline-U1-9a4f!",
+        "user2": "DemoOnline-U2-7c2b!",
+        "user3": "DemoOnline-U3-5e8d!",
+        "user4": "DemoOnline-U4-3f1a!",
+    }
+    prod_settings = Settings(
+        app_env="production",
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "prod.db"),
+        vector_store_backend="local",
+        local_vector_index_path=str(tmp_path / "prod_vec.json"),
+        cache_backend="memory",
+        llm_provider="demo",
+        langsmith_tracing=False,
+        jwt_secret_key="a" * 48,
+        jwt_expire_minutes=60,
+        demo_user_passwords_json=json.dumps(demo_pws),
+        local_creds_txt_path=str(tmp_path / "should_not_exist.txt"),
+    )
+    app = create_app(settings=prod_settings, auto_bootstrap=True)
+    with TestClient(app) as client:
+        # Must NOT write local credentials file or expose /auth/dev-accounts in production
+        assert not (tmp_path / "should_not_exist.txt").exists()
+        assert client.get("/api/v1/auth/dev-accounts").status_code == 404
+
+        # Login returns a valid 3-part HS256 JWT + roles (user1=admin, user2=user)
+        r1 = client.post("/api/v1/auth/login", json={"username": "user1", "password": demo_pws["user1"]})
+        assert r1.status_code == 200
+        tok1 = r1.json()["session_token"]
+        assert tok1.count(".") == 2
+        assert r1.json()["user"]["role"] == "admin"
+
+        r2 = client.post("/api/v1/auth/login", json={"username": "user2", "password": demo_pws["user2"]})
+        assert r2.status_code == 200
+        assert r2.json()["user"]["role"] == "user"
+
+        # Tampered JWT signature is rejected (401)
+        tampered = tok1[:-4] + ("AAAA" if not tok1.endswith("AAAA") else "BBBB")
+        assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tampered}"}).status_code == 401
+
+        # Expired JWT is rejected (401 with explicit expiration message)
+        expired_tok, _ = app.state.container.auth_service._issue_jwt(
+            username="user1",
+            display_name="User 1",
+            tenant_id="tenant-acme",
+            role="admin",
+            expires_delta=timedelta(seconds=-5),
+        )
+        exp_resp = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {expired_tok}"})
+        assert exp_resp.status_code == 401
+        assert "expired" in exp_resp.json()["detail"].lower()
 
 
 def test_streamlit_ui_four_user_login_logout_and_strict_chat_isolation(api_client):
