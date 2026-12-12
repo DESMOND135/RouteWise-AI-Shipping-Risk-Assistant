@@ -2,6 +2,19 @@
 
 > **Important Notice:** RouteWise AI is a locally runnable, portfolio- and interview-ready engineering project focused on **dairy products transported by sea** (milk, cheese, yoghurt, butter in refrigerated reefer containers). All sample shipment records (`data/shipments/`), sample compliance PDFs (`data/compliance_docs/`), and default weather/web advisories are **fictional sample / simulated data**—not real-world regulatory, food-safety, or legal advice. **No cloud infrastructure has been deployed to AWS**, and no paid services are enabled by default.
 
+### Live Online Demo (free tiers, no credit card)
+
+| Component | Hosting | URL |
+|---|---|---|
+| Streamlit frontend | Streamlit Community Cloud | https://routewise-ai-shipping.streamlit.app |
+| FastAPI backend | Render Free Web Service (Docker) | https://routewise-ai-backend.onrender.com/health |
+| PostgreSQL (shipments, users, conversations, agent state, reviews) | Neon Free (AWS us-east-1) | — (private) |
+
+- Login is required (JWT HS256, 4 fictional demo accounts `user1`–`user4`). Demo passwords are **not** published in this repository; ask the project owner.
+- The Render free instance sleeps after ~15 minutes idle, so the first request can take ~50 seconds.
+- Live checks performed on 2026-12-12: health, login, wrong password / missing / tampered token rejected (401), 4-user conversation isolation (cross-user 403), Groq answers with tool calls, document citations, SSE streaming through Render, logout token revocation.
+- Still simulated online: weather and web search (mock), human-review email (no reviewer email configured on the server), semantic cache is in-memory (resets on restart). LangSmith tracing is off unless enabled in Render settings.
+
 ---
 
 ## 1. Project Overview
