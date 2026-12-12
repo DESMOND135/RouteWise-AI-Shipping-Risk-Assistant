@@ -1,0 +1,240 @@
+{
+  "evaluation_type": "ragas",
+  "is_real_ragas_run": true,
+  "status": "partial",
+  "run_timestamp_utc": "2026-12-12T14:53:14.810646+00:00",
+  "is_fictional_dataset": true,
+  "dataset_size": 5,
+  "llm_provider": "groq",
+  "llm_model": "openai/gpt-oss-120b",
+  "judge_model": "groq:openai/gpt-oss-120b",
+  "embedding_provider": "hashing",
+  "embedding_dimension": 384,
+  "embedding_note": "Uses RouteWise's zero-download 384-d local HashingEmbedder adapter for Answer Relevance to avoid multi-GB PyTorch downloads. Switch EMBEDDING_PROVIDER=sentence_transformers for dense neural embeddings if disk space permits.",
+  "notice": "Results come from a real RAGAS LLM-as-a-judge run over a small fictional compliance evaluation dataset. Null scores indicate a metric failed or hit provider rate limits.",
+  "summary": {
+    "context_precision": 1.0,
+    "context_recall": 1.0,
+    "faithfulness": 1.0,
+    "answer_relevancy": 0.5278
+  },
+  "valid_counts": {
+    "context_precision": 5,
+    "context_recall": 5,
+    "faithfulness": 1,
+    "answer_relevancy": 5
+  },
+  "errors": [],
+  "per_question_results": [
+    {
+      "id": "rag-01",
+      "question": "What documents are required for UN3480 lithium-ion battery packs entering the EU?",
+      "reference_answer": "Standalone UN3480 lithium-ion battery packs entering the EU require a valid signed UN 38.3 Test Summary, a completed Multimodal Dangerous Goods Form (DGD) declaring net battery weight, Watt-hour rating, and Packing Instruction P903 compliance, plus Class 9A container placarding on all four sides when gross hazmat weight exceeds 1,000 kg.",
+      "generated_answer": "**Required documents for UN\u202f3480 (stand\u2011alone lithium\u2011ion battery packs) entering the European Union**\n\n| Document | What it proves / why it is needed | Where the requirement is stated |\n|----------|-----------------------------------|---------------------------------|\n| **UN\u202f38.3 Test Summary** (signed by the battery manufacturer or an accredited testing laboratory) | Confirms that the batteries have passed the UN\u202f38.3 safety tests required for all lithium\u2011ion cells and packs before they can be shipped as dangerous goods. |\u202f[FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf, p.\u202f2] |\n| **Multimodal Dangerous Goods Form (DGD)** \u2013 completed and attached to the shipment | Declares the net battery weight, the Watt\u2011hour (Wh) rating of each pack, and confirms compliance with Packing Instruction\u202fP903 (the IMDG Code instruction for UN\u202f3480). |\u202f[FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf, p.\u202f2] |\n| **Entry Summary Declaration (ENS) via the Import Control System\u202f2 (ICS2)** \u2013 submitted at least 24\u202fh before the vessel is loaded at the foreign port of departure | Provides customs with the HS code (8507.60.00), detailed cargo description, buyer/seller EORI numbers and consignee address, enabling pre\u2011arrival risk screening. |\u202f[FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf, p.\u202f1] |\n\n> **Note on non\u2011document requirements** \u2013 When the total hazardous\u2011material weight in a container exceeds\u202f1\u202f000\u202fkg, the container must also be **placarded on all four sides with Class\u202f9A lithium\u2011battery labels** (see the same source on p.\u202f2). This is a physical marking, not a document, but it is part of the overall compliance package.\n\n### Summary\nTo ship UN\u202f3480 lithium\u2011ion battery packs into the EU you must provide:\n\n1. **UN\u202f38.3 test summary** (manufacturer or accredited lab signature).  \n2. **Completed Multimodal Dangerous Goods Form (DGD)** showing weight, Wh rating and P903 compliance.  \n3. **ENS filing through the EU\u2019s ICS2 system** (including HS code, accurate description, EORI numbers, and consignee details).  \n\nThese three documents satisfy the EU customs and IMDG\u2011Code hazardous\u2011goods requirements for maritime freight of UN\u202f3480 packs. (All references are to the fictional prototype guide used for this answer.)",
+      "retrieved_contexts": [
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nSection 2: Lithium-Ion Battery Packs (UN3480, Class 9) Rules\nStandalone lithium-ion battery packs classified under UN3480 (HS 8507.60.00) fall under IMDG Class 9\nMiscellaneous Dangerous Goods. For maritime freight into the EU, shippers must supply:\n1. A valid UN 38.3 Test Summary signed by the manufacturer or",
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nFictional EU Customs & Lithium-Ion Battery Import Guide (2026 Edition)\nSection 1: EU ICS2 Pre-Arrival Filing Requirements\nAll maritime containerized shipments entering European Union ports such as Rotterdam, Hamburg, and Antwerp\nmust submit an Entry Summary Declaration (ENS) through the Import Control System "
+      ],
+      "citations": [
+        {
+          "document_name": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
+          "page_number": 2,
+          "score": 0.8522,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Lithium-Ion Battery Packs (UN3480, Class 9) Rules Standalone lithium-ion battery packs classified under UN348"
+        },
+        {
+          "document_name": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
+          "page_number": 1,
+          "score": 0.5203,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional EU Customs & Lithium-Ion Battery Import Guide (2026 Edition) Section 1: EU ICS2 Pre-Arrival Filing Requirement"
+        },
+        {
+          "document_name": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
+          "page_number": 3,
+          "score": 0.397,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 3: Cold-Chain & High-Value Cargo Arrival Controls Shipments valued above USD 250,000 entering EU customs territo"
+        },
+        {
+          "document_name": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
+          "page_number": 2,
+          "score": 0.3211,
+          "excerpt": "1,000 kg. 4. State of Charge (SoC) must not exceed 30 percent for air transit; for ocean transit, RouteWise prototype policy recommends SoC at or below 50 percent and thermal-runaway insulated inner packaging. FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pd"
+        }
+      ],
+      "scores": {
+        "context_precision": 1.0,
+        "context_recall": 1.0,
+        "faithfulness": null,
+        "answer_relevancy": 0.4415
+      }
+    },
+    {
+      "id": "rag-02",
+      "question": "What is the US CBP ISF 10+2 filing deadline and liquidated damages penalty?",
+      "reference_answer": "Importers must transmit the ISF 10+2 filing to US CBP no later than 24 hours before cargo is laden aboard the vessel at the foreign port. Missing or inaccurate manufacturer addresses trigger HOLD_ISF_DISCREPANCY and potential liquidated damages of USD 5,000 per violation up to USD 10,000 per shipment.",
+      "generated_answer": "**US\u202fCBP Importer Security Filing (ISF\u202f10+2) \u2013 Deadline**\n\n- The ISF\u202f10+2 must be transmitted **no later than\u202f24\u202fhours before the cargo is laden aboard the vessel at the foreign port**\u202f[FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f1].\n\n**Liquidated\u2011damages penalty for ISF violations**\n\n- If required data (e.g., the manufacturer\u2019s full street address) is missing or inaccurate, CBP can place the shipment on a **HOLD_ISF_DISCREPANCY** status and impose **liquidated damages of US\u202f$5,000 per violation, up to a maximum of US\u202f$10,000 per shipment**\u202f[FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f1].\n\n---\n\n*Note: The source documents are labeled \u201cFICTIONAL\u202f\u2026\u202fHandbook 2026\u201d and are provided for educational/testing purposes only; they do not constitute real legal or regulatory guidance.*",
+      "retrieved_contexts": [
+        "elements include Seller, Buyer, Importer of Record Number, Consignee Number, Manufacturer (or Supplier) name\nand street address, Ship-to Party, Country of Origin, Harmonized Tariff Schedule (HTS-US) 6-digit number,\nContainer Stuffing Location, and Consolidator.\nMissing or inaccurate manufacturer addresses result in an immediate CBP HOLD_ISF_DISCREPANCY status and\npotential liquidated damages of USD 5,000 per violation up to USD 10,000 per shipmen",
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nFictional US CBP Maritime Import Compliance Handbook (2026 Edition)\nSection 1: Importer Security Filing (ISF 10+2) Rules\nFor all ocean vessel cargo destined for United States ports (including Los Angeles, Long Beach, and New York),\nimporters must transmit an Importer Security Filing (ISF 10+2) to US Customs a"
+      ],
+      "citations": [
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 1,
+          "score": 0.735,
+          "excerpt": "elements include Seller, Buyer, Importer of Record Number, Consignee Number, Manufacturer (or Supplier) name and street address, Ship-to Party, Country of Origin, Harmonized Tariff Schedule (HTS-US) 6-digit number, Container Stuffing Location, and Consolidator"
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 1,
+          "score": 0.7197,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional US CBP Maritime Import Compliance Handbook (2026 Edition) Section 1: Importer Security Filing (ISF 10+2) Rules"
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 2,
+          "score": 0.5404,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Resolving a CBP Customs Hold When a shipment is placed on HOLD_ISF_DISCREPANCY at Los Angeles or Long Beach,"
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 2,
+          "score": 0.3876,
+          "excerpt": "Typical prototype clearance time after complete filing is 24 to 72 hours. FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf - Page 2 of 3 (Fictional Prototype Document)"
+        }
+      ],
+      "scores": {
+        "context_precision": 1.0,
+        "context_recall": 1.0,
+        "faithfulness": 1.0,
+        "answer_relevancy": 0.5517
+      }
+    },
+    {
+      "id": "rag-03",
+      "question": "What export control documents are required for dual-use high-technology goods like optical sensors or lithography mirrors?",
+      "reference_answer": "Dual-use high-technology goods such as precision optical sensors (HS 9031.49.90) and semiconductor lithography mirrors (HS 9001.90.00) require an End-User Certificate (EUC), an Export Control Classification Number (ECCN), confirmation of an export license or license exception, and final release sign-off by a qualified human trade compliance officer.",
+      "generated_answer": "**Export\u2011control paperwork for dual\u2011use high\u2011technology items (e.g., precision optical sensors\u202fHS\u202f9031.49.90 or semiconductor lithography mirrors\u202fHS\u202f9001.90.00)**  \n\nAccording to the fictional policy\u202f*Sanctions_and_DualUse_Screening_Policy_2026* (Section\u202f2, \u201cDual\u2011Use High\u2011Technology Goods\u201d) the shipper must provide the following documents before the cargo can be released:\n\n| Required document | What it shows | Why it\u2019s needed |\n|-------------------|---------------|-----------------|\n| **End\u2011User Certificate (EUC)** | A signed statement from the ultimate consignee confirming the intended end\u2011use and that the item will not be used for prohibited activities. | Demonstrates compliance with the EU Dual\u2011Use Regulation and the U.S. Export Administration Regulations (EAR). |\n| **Export Control Classification Number (ECCN)** | The specific ECCN (or a \u201cno\u2011ECCN \u2013 EAR99\u201d statement) that classifies the item under the EAR. | Allows the exporter and the authorities to determine whether a license is required or a license\u2011exception applies. |\n| **Export\u2011license status (license or license\u2011exception)** | A declaration that either an export licence has been obtained, or that the shipment qualifies for a recognised licence\u2011exception (e.g.,\u202f\u00a7\u202f740\u202for\u202f\u00a7\u202f742 of the EAR). | Confirms that the shipment meets the legal requirement to move the dual\u2011use item out of the exporting country. |\n\nThe same policy also requires the shipper to **confirm whether an export licence or a licence\u2011exception applies** for the specific HS/ECCN combination. If a licence is required, a copy of the approved licence must be attached to the commercial invoice or accompanying export documentation.\n\n*Additional note from the fictional U.S. Customs\u2011Border\u2011Protection handbook* \u2013 when a dual\u2011use item is flagged, the customs broker must also **upload an ECCN classification statement** together with the commercial invoice, packing list and Bill of Lading (see *FICTIONAL_US_CBP_Import_Compliance_Handbook_2026*, p.\u202f2). This reinforces the need for the ECCN information in the export\u2011control package.\n\n---\n\n### Summary checklist for a shipment of optical sensors or lithography mirrors\n\n1. **End\u2011User Certificate (EUC)** \u2013 signed by the ultimate end\u2011user.  \n2. **ECCN declaration** \u2013 the correct ECCN (e.g.,\u202f5A991 for many optical sensors) or a statement that the item is EAR99.  \n3. **Export licence or licence\u2011exception documentation** \u2013 copy of the licence or a statement that a valid",
+      "retrieved_contexts": [
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nSection 2: Dual-Use High-Technology Goods\nPrecision optical sensors (HS 9031.49.90), semiconductor lithography mirrors (HS 9001.90.00), and advanced\nindustrial robotics may be subject to EU Dual-Use Regulation or US Export Administration Regulations (EAR).\nShippers must provide an End-User Certificate (EUC), ",
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nSection 2: Resolving a CBP Customs Hold\nWhen a shipment is placed on HOLD_ISF_DISCREPANCY at Los Angeles or Long Beach, the customs broker\nmust:\n1. Submit an amended ISF transmission with the verified factory name and full physical street address (P.O. boxes\nare not accepted).\n2. Upload the commercial invoice"
+      ],
+      "citations": [
+        {
+          "document_name": "FICTIONAL_Sanctions_and_DualUse_Screening_Policy_2026.pdf",
+          "page_number": 2,
+          "score": 0.7114,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Dual-Use High-Technology Goods Precision optical sensors (HS 9031.49.90), semiconductor lithography mirrors ("
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 2,
+          "score": 0.3242,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Resolving a CBP Customs Hold When a shipment is placed on HOLD_ISF_DISCREPANCY at Los Angeles or Long Beach,"
+        },
+        {
+          "document_name": "FICTIONAL_Sanctions_and_DualUse_Screening_Policy_2026.pdf",
+          "page_number": 1,
+          "score": 0.2912,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional Export Control, Sanctions & Dual-Use Screening Policy (2026) Section 1: Restricted Party and End-Use Screening"
+        },
+        {
+          "document_name": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+          "page_number": 1,
+          "score": 0.2675,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional Maritime Hazardous Materials & Storm Routing SOP (2026) Section 1: IMDG Code Segregation and Documentation Eve"
+        }
+      ],
+      "scores": {
+        "context_precision": 1.0,
+        "context_recall": 1.0,
+        "faithfulness": null,
+        "answer_relevancy": 0.4588
+      }
+    },
+    {
+      "id": "rag-04",
+      "question": "What actions are required when a vessel carrying Class 3 or Class 9 dangerous goods faces severe storms above 40 knots?",
+      "reference_answer": "When gale-force winds exceed 40 knots or waves exceed 5.0 meters, operations teams must verify container lashing and under-deck stowage with the carrier, notify the destination port hazmat coordinator if ETA shifts by more than 24 hours, and escalate combined Hazmat, Severe Weather, and High-Value (> USD 250,000) shipments to a senior human risk reviewer.",
+      "generated_answer": "**Required actions when a vessel carrying IMDG\u202fClass\u202f3 (flammable liquids) or Class\u202f9 (miscellaneous dangerous goods) encounters severe weather with gale\u2011force winds\u202f>\u202f40\u202fknots (or wave heights\u202f>\u202f5\u202fm):**\n\n| Step | What to do | Why it matters |\n|------|------------|----------------|\n| 1. **Confirm cargo securing** | Verify that all containers holding the Class\u202f3 or Class\u202f9 goods are properly lashed and that any under\u2011deck stowage has been confirmed with the carrier. | Severe motion can loosen lashings or shift cargo, increasing the risk of leaks, spills, or fire. |\n| 2. **Update the destination port** | Notify the haz\u2011mat coordinator at the destination port if the vessel\u2019s estimated time of arrival (ETA) changes by **more than 24\u202fhours** because of the storm. | The port needs the revised ETA to adjust handling plans, allocate safe stowage areas, and ensure emergency response resources are ready. |\n| 3. **Escalate high\u2011value hazardous shipments** | If the shipment is a **combined Hazmat\u202f+\u202fSevere\u2011Weather\u202f+\u202fHigh\u2011Value** (value\u202f>\u202fUSD\u202f250,000) cargo, immediately escalate the situation to a senior human (e.g., senior operations manager, chief safety officer). | High\u2011value hazardous cargo warrants additional oversight to protect both the cargo and safety of the vessel/crew. |\n\nThese steps are explicitly outlined in the **\u201cSevere Weather & Storm Corridor Escalation\u201d** section of the fictional SOP (see *FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf, p.\u202f2*).  \n\n> *Note: The source document is a fictional prototype created for educational/testing purposes and should not be taken as real legal or regulatory guidance.*",
+      "retrieved_contexts": [
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nSection 2: Severe Weather & Storm Corridor Escalation\nWhen a vessel carrying IMDG Class 3 or Class 9 dangerous goods approaches a port or sea corridor with\ngale-force winds above 40 knots or significant wave heights exceeding 5.0 meters (such as winter storms in the\nNorth Sea approaching Rotterdam or typhoons",
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nFictional Maritime Hazardous Materials & Storm Routing SOP (2026)\nSection 1: IMDG Code Segregation and Documentation\nEvery dangerous goods booking must undergo pre-gate verification at least 72 hours prior to vessel cut-off.\nRequired documents are the Multimodal Dangerous Goods Declaration (DGD), Container Pa"
+      ],
+      "citations": [
+        {
+          "document_name": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+          "page_number": 2,
+          "score": 0.8609,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Severe Weather & Storm Corridor Escalation When a vessel carrying IMDG Class 3 or Class 9 dangerous goods app"
+        },
+        {
+          "document_name": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+          "page_number": 1,
+          "score": 0.6711,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional Maritime Hazardous Materials & Storm Routing SOP (2026) Section 1: IMDG Code Segregation and Documentation Eve"
+        },
+        {
+          "document_name": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
+          "page_number": 2,
+          "score": 0.6403,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Lithium-Ion Battery Packs (UN3480, Class 9) Rules Standalone lithium-ion battery packs classified under UN348"
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 3,
+          "score": 0.5819,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 3: Hazardous Liquids Entering US East Coast Ports Flammable liquid shipments classified under Class 3 (e.g., UN1"
+        }
+      ],
+      "scores": {
+        "context_precision": 1.0,
+        "context_recall": 1.0,
+        "faithfulness": null,
+        "answer_relevancy": 0.5401
+      }
+    },
+    {
+      "id": "rag-05",
+      "question": "What documents are required for Class 3 flammable liquid UN1993 shipments arriving at the Port of New York?",
+      "reference_answer": "Class 3 flammable liquid UN1993 shipments arriving at the Port of New York / New Jersey require an IMDG Dangerous Goods Declaration, a Safety Data Sheet (SDS) listing closed-cup flash point in degrees Celsius, a 24-hour US emergency response telephone number such as CHEMTREC, and a Container Packing Certificate prior to terminal gate-in.",
+      "generated_answer": "**Required documentation for Class\u202f3 flammable\u2011liquid shipments (UN\u202f1993) that are destined for the Port of New\u202fYork**\n\n| Document | What it must contain / purpose | Source |\n|----------|--------------------------------|--------|\n| **IMDG Dangerous\u202fGoods Declaration** (or \u201cMultimodal Dangerous\u202fGoods Declaration\u201d) | Completed in accordance with the IMDG Code; identifies the cargo as Class\u202f3, UN\u202f1993, and includes all required shipping marks and quantity details. | \u3010FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f3\u3011; \u3010FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf, p.\u202f1\u3011 |\n| **Safety Data Sheet (SDS)** | Must list the closed\u2011cup flash point in\u202f\u00b0C (and other standard SDS sections). | \u3010FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f3\u3011 |\n| **24\u2011hour US emergency\u2011response telephone number** (e.g., CHEMTREC) | A 24\u202fh contact that can be reached by US authorities in case of an incident. | \u3010FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f3\u3011 |\n| **Container Packing Certificate (CPC)** | Certifies that the container has been packed in compliance with UN packaging requirements for hazardous liquids. | \u3010FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf, p.\u202f3\u3011; also referenced in the SOP as \u201cContainer Packing Certificate (CPC)\u201d. |\n| **UN packaging certification marks** | The packaging used must bear the appropriate UN\u2011approved marks indicating it meets the required performance tests for Class\u202f3 liquids. | \u3010FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf, p.\u202f1\u3011 |\n\n**Key points**\n\n- All of the above documents must be **available prior to terminal gate\u2011in at the origin port** and must be presented to the New\u202fYork/\u200bNew\u202fJersey port authorities on arrival.  \n- The **IMDG Dangerous\u202fGoods Declaration** and the **Container Packing Certificate** are the core IMDG\u2011code documents; the SOP adds that the declaration must be submitted at least 72\u202fhours before vessel cut\u2011off for pre\u2011gate verification.  \n- The **Safety Data Sheet** must specifically include the flash\u2011point value (closed\u2011cup, \u00b0C) to satisfy U.S. import\u2011haz",
+      "retrieved_contexts": [
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nSection 3: Hazardous Liquids Entering US East Coast Ports\nFlammable liquid shipments classified under Class 3 (e.g., UN1993 industrial solvents) arriving at the Port of New\nYork / New Jersey require an IMDG Dangerous Goods Declaration, a Safety Data Sheet (SDS) listing closed-cup\nflash point in degrees Celsiu",
+        "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS\nREAL LEGAL OR SHIPPING ADVICE.\nFictional Maritime Hazardous Materials & Storm Routing SOP (2026)\nSection 1: IMDG Code Segregation and Documentation\nEvery dangerous goods booking must undergo pre-gate verification at least 72 hours prior to vessel cut-off.\nRequired documents are the Multimodal Dangerous Goods Declaration (DGD), Container Pa"
+      ],
+      "citations": [
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 3,
+          "score": 0.9306,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 3: Hazardous Liquids Entering US East Coast Ports Flammable liquid shipments classified under Class 3 (e.g., UN1"
+        },
+        {
+          "document_name": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+          "page_number": 1,
+          "score": 0.6061,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional Maritime Hazardous Materials & Storm Routing SOP (2026) Section 1: IMDG Code Segregation and Documentation Eve"
+        },
+        {
+          "document_name": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+          "page_number": 1,
+          "score": 0.3723,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Fictional US CBP Maritime Import Compliance Handbook (2026 Edition) Section 1: Importer Security Filing (ISF 10+2) Rules"
+        },
+        {
+          "document_name": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+          "page_number": 2,
+          "score": 0.2762,
+          "excerpt": "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE. Section 2: Severe Weather & Storm Corridor Escalation When a vessel carrying IMDG Class 3 or Class 9 dangerous goods app"
+        }
+      ],
+      "scores": {
+        "context_precision": 1.0,
+        "context_recall": 1.0,
+        "faithfulness": null,
+        "answer_relevancy": 0.6468
+      }
+    }
+  ]
+}

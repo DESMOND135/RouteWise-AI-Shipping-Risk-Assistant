@@ -82,9 +82,28 @@ def test_conversation_list_and_resume_and_hitl_decision(api_client):
     reviews = api_client.get("/api/v1/reviews?tenant_id=tenant-acme").json()
     assert len(reviews) >= 1
     rev_id = reviews[0]["review_id"]
+
+    # Guessing review_id without valid token must be rejected (403)
+    bad_dec = api_client.post(
+        f"/api/v1/reviews/{rev_id}/decision?tenant_id=tenant-acme",
+        json={
+            "decision": "APPROVED",
+            "approval_token": "wrong-guessed-token-1234",
+            "reviewer_note": "Unauthorized guess",
+        },
+    )
+    assert bad_dec.status_code == 403
+
+    # Fetch the one-time approval token from the simulated reviewer email outbox
+    sim_box = api_client.get("/api/v1/reviews/simulated-emails?tenant_id=tenant-acme").json()
+    mail = next(m for m in sim_box["emails"] if m["review_id"] == rev_id)
     decided = api_client.post(
         f"/api/v1/reviews/{rev_id}/decision?tenant_id=tenant-acme",
-        json={"decision": "APPROVED", "reviewer_note": "Verified lashing & ICS2 filing."},
+        json={
+            "decision": "APPROVED",
+            "approval_token": mail["approval_token"],
+            "reviewer_note": "Verified lashing & ICS2 filing.",
+        },
     )
     assert decided.status_code == 200
     assert decided.json()["status"] == "APPROVED"

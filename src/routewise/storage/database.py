@@ -89,6 +89,9 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
     risk_reasons_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW' CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')),
     reviewer_note TEXT NOT NULL DEFAULT '',
+    approval_token_hash TEXT NOT NULL DEFAULT '',
+    email_status TEXT NOT NULL DEFAULT 'NOT_SENT',
+    email_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -117,10 +120,24 @@ class DatabaseManager:
         return sql
 
     def init_schema(self) -> None:
-        """Initialize tables for SQLite; for PostgreSQL, verify connection (init.sql creates schema)."""
+        """Initialize tables for SQLite (with safe column migrations); verify PostgreSQL."""
         if self.backend == "sqlite":
             with self.write_connection() as conn:
                 conn.executescript(SQLITE_SCHEMA_SQL)
+                # Ensure newer HITL columns exist on pre-existing local SQLite databases
+                cols = {
+                    r["name"]
+                    for r in conn.execute("PRAGMA table_info(hitl_review_queue)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("approval_token_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("email_status", "TEXT NOT NULL DEFAULT 'NOT_SENT'"),
+                    ("email_error", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col_name not in cols:
+                        conn.execute(
+                            f"ALTER TABLE hitl_review_queue ADD COLUMN {col_name} {col_def}"
+                        )
                 conn.commit()
             logger.info("Initialized SQLite schema at %s", self.sqlite_path)
         else:

@@ -1,28 +1,46 @@
-"""Human-in-the-Loop (HITL) risk evaluator and local review queue placeholder.
+"""Human-in-the-Loop (HITL) risk evaluator, token-protected review queue, and email alerts.
 
-Prototype scope note:
-- This module demonstrates WHERE and WHY an uncertain or high-risk shipping risk
-  recommendation should be escalated to a human compliance/operations reviewer.
-- It stores review items locally in PostgreSQL/SQLite (`hitl_review_queue`) and
-  exposes approve/reject endpoints for demonstration.
-- It is NOT a full production approval workflow (no RBAC, SLA timers, Slack/email
-  paging, or dual-control audit signing).
+Security design:
+- Each review item receives a unique `review_id` AND a cryptographically random
+  one-time `approval_token` (`secrets.token_urlsafe(24)`).
+- Only the SHA-256 hash (`approval_token_hash`) is stored in PostgreSQL/SQLite;
+  the raw token is sent exclusively via the reviewer notification email (or local
+  simulated outbox when `EMAIL_PROVIDER=simulated`).
+- Approving or rejecting a review requires presenting the matching token (verified
+  with `hmac.compare_digest`), so guessing a `review_id` alone fails with HTTP 403.
+- Decided reviews cannot be overwritten (`HTTP 409 Conflict`).
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from routewise.config import Settings
-from routewise.schemas import HitlReviewItem, HitlReviewSummary
+from routewise.hitl.notifier import ReviewEmailNotifier
+from routewise.schemas import HitlReviewItem, HitlReviewStatusPublic, HitlReviewSummary
 from routewise.storage.database import DatabaseManager
+
+
+class ReviewAuthorizationError(PermissionError):
+    """Raised when an approval/rejection attempt supplies an invalid or missing token."""
+
+
+class ReviewAlreadyDecidedError(ValueError):
+    """Raised when attempting to decide a review item that is no longer PENDING_REVIEW."""
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def _parse_list(value: Any) -> list[str]:
@@ -38,11 +56,12 @@ def _parse_list(value: Any) -> list[str]:
 
 
 class HitlReviewQueue:
-    """Evaluates escalation rules and persists flagged items to a local review table."""
+    """Evaluates escalation rules, sends reviewer alerts, and enforces token-protected decisions."""
 
     def __init__(self, db: DatabaseManager, settings: Settings) -> None:
         self.db = db
         self.settings = settings
+        self.notifier = ReviewEmailNotifier(settings)
 
     def assess_risk_reasons(
         self,
@@ -87,7 +106,6 @@ class HitlReviewQueue:
         if tool_errors:
             reasons.append(f"One or more tools failed/timed out: {', '.join(tool_errors)}")
 
-        # Deduplicate while preserving order
         return list(dict.fromkeys(reasons))
 
     def enqueue_if_needed(
@@ -103,15 +121,27 @@ class HitlReviewQueue:
             return HitlReviewSummary(requires_review=False, status="NOT_REQUIRED")
 
         review_id = f"rev-{uuid.uuid4().hex[:10]}"
+        raw_token = secrets.token_urlsafe(24)
+        token_hash = _hash_token(raw_token)
         now = _now_iso()
+
+        # Notify reviewer (simulated local outbox or real SMTP; failures never crash chat)
+        delivery = self.notifier.notify_reviewer(
+            review_id=review_id,
+            tenant_id=tenant_id,
+            reasons=reasons,
+            approval_token=raw_token,
+        )
+
         with self.db.write_connection() as conn:
             self.db.execute_write(
                 conn,
                 """
                 INSERT INTO hitl_review_queue (
                     review_id, conversation_id, tenant_id, user_id, question,
-                    draft_answer, risk_reasons_json, status, reviewer_note, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    draft_answer, risk_reasons_json, status, reviewer_note,
+                    approval_token_hash, email_status, email_error, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     review_id,
@@ -123,6 +153,9 @@ class HitlReviewQueue:
                     json.dumps(reasons),
                     "PENDING_REVIEW",
                     "",
+                    token_hash,
+                    delivery.status,
+                    delivery.error,
                     now,
                     now,
                 ),
@@ -134,6 +167,26 @@ class HitlReviewQueue:
             review_id=review_id,
             reasons=reasons,
             status="PENDING_REVIEW",
+            email_status=delivery.status,
+            email_error=delivery.error,
+        )
+
+    @staticmethod
+    def _row_to_item(r: dict[str, Any]) -> HitlReviewItem:
+        return HitlReviewItem(
+            review_id=r["review_id"],
+            conversation_id=r["conversation_id"],
+            tenant_id=r["tenant_id"],
+            user_id=r["user_id"],
+            question=r["question"],
+            draft_answer=r["draft_answer"],
+            risk_reasons=_parse_list(r["risk_reasons_json"]),
+            status=r["status"],
+            reviewer_note=r.get("reviewer_note") or "",
+            email_status=r.get("email_status") or "NOT_SENT",
+            email_error=r.get("email_error") or "",
+            created_at=str(r["created_at"]),
+            updated_at=str(r["updated_at"]),
         )
 
     def list_reviews(self, tenant_id: str, limit: int = 25) -> list[HitlReviewItem]:
@@ -148,29 +201,77 @@ class HitlReviewQueue:
                 """,
                 (tenant_id, limit),
             )
-        return [
-            HitlReviewItem(
-                review_id=r["review_id"],
-                conversation_id=r["conversation_id"],
-                tenant_id=r["tenant_id"],
-                user_id=r["user_id"],
-                question=r["question"],
-                draft_answer=r["draft_answer"],
-                risk_reasons=_parse_list(r["risk_reasons_json"]),
-                status=r["status"],
-                reviewer_note=r.get("reviewer_note") or "",
-                created_at=str(r["created_at"]),
-                updated_at=str(r["updated_at"]),
+        return [self._row_to_item(r) for r in rows]
+
+    def get_public_status(self, tenant_id: str, review_id: str) -> HitlReviewStatusPublic | None:
+        """Return chat-safe live review status (only reveals approved_answer when APPROVED)."""
+        with self.db.write_connection() as conn:
+            row = self.db.execute_fetchone(
+                conn,
+                "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",
+                (review_id, tenant_id),
             )
-            for r in rows
-        ]
+        if not row:
+            return None
+        status = row["status"]
+        return HitlReviewStatusPublic(
+            review_id=row["review_id"],
+            status=status,
+            risk_reasons=_parse_list(row["risk_reasons_json"]),
+            reviewer_note=row.get("reviewer_note") or "",
+            email_status=row.get("email_status") or "NOT_SENT",
+            approved_answer=row["draft_answer"] if status == "APPROVED" else None,
+            updated_at=str(row["updated_at"]),
+        )
+
+    def get_review_with_token(
+        self, tenant_id: str, review_id: str, approval_token: str
+    ) -> HitlReviewItem | None:
+        """Fetch full review item ONLY when the caller presents the matching cryptographic token."""
+        with self.db.write_connection() as conn:
+            row = self.db.execute_fetchone(
+                conn,
+                "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",
+                (review_id, tenant_id),
+            )
+        if not row:
+            return None
+        stored_hash = row.get("approval_token_hash") or ""
+        provided_hash = _hash_token((approval_token or "").strip())
+        if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
+            raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
+        return self._row_to_item(row)
 
     def record_decision(
-        self, tenant_id: str, review_id: str, decision: str, reviewer_note: str
+        self,
+        tenant_id: str,
+        review_id: str,
+        decision: str,
+        approval_token: str,
+        reviewer_note: str = "",
     ) -> HitlReviewItem | None:
+        """Approve or reject a PENDING_REVIEW item after constant-time token verification."""
         now = _now_iso()
         with self.db.write_connection() as conn:
-            updated = self.db.execute_write(
+            row = self.db.execute_fetchone(
+                conn,
+                "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",
+                (review_id, tenant_id),
+            )
+            if not row:
+                return None
+
+            stored_hash = row.get("approval_token_hash") or ""
+            provided_hash = _hash_token((approval_token or "").strip())
+            if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
+                raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
+
+            if row["status"] != "PENDING_REVIEW":
+                raise ReviewAlreadyDecidedError(
+                    f"Review {review_id} has already been finalized ({row['status']})."
+                )
+
+            self.db.execute_write(
                 conn,
                 """
                 UPDATE hitl_review_queue
@@ -180,25 +281,9 @@ class HitlReviewQueue:
                 (decision, reviewer_note, now, review_id, tenant_id),
             )
             conn.commit()
-            if updated == 0:
-                return None
-            row = self.db.execute_fetchone(
+            updated_row = self.db.execute_fetchone(
                 conn,
                 "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",
                 (review_id, tenant_id),
             )
-        if not row:
-            return None
-        return HitlReviewItem(
-            review_id=row["review_id"],
-            conversation_id=row["conversation_id"],
-            tenant_id=row["tenant_id"],
-            user_id=row["user_id"],
-            question=row["question"],
-            draft_answer=row["draft_answer"],
-            risk_reasons=_parse_list(row["risk_reasons_json"]),
-            status=row["status"],
-            reviewer_note=row.get("reviewer_note") or "",
-            created_at=str(row["created_at"]),
-            updated_at=str(row["updated_at"]),
-        )
+        return self._row_to_item(updated_row) if updated_row else None

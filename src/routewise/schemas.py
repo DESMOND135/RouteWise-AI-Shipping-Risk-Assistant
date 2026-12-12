@@ -36,6 +36,9 @@ class HitlReviewSummary(BaseModel):
     review_id: str | None = None
     reasons: list[str] = Field(default_factory=list)
     status: str = "NOT_REQUIRED"
+    email_status: str = "NOT_SENT"
+    email_error: str = ""
+    reviewer_note: str = ""
 
 
 class ChatRequest(BaseModel):
@@ -139,10 +142,30 @@ class HitlReviewItem(BaseModel):
     risk_reasons: list[str]
     status: Literal["PENDING_REVIEW", "APPROVED", "REJECTED"]
     reviewer_note: str = ""
+    email_status: str = "NOT_SENT"
+    email_error: str = ""
     created_at: str
+    updated_at: str
+
+
+class HitlReviewStatusPublic(BaseModel):
+    """User-safe live status view for a review item in chat (hides unapproved/rejected drafts)."""
+
+    review_id: str
+    status: Literal["PENDING_REVIEW", "APPROVED", "REJECTED"]
+    risk_reasons: list[str] = Field(default_factory=list)
+    reviewer_note: str = ""
+    email_status: str = "NOT_SENT"
+    approved_answer: str | None = None
     updated_at: str
 
 
 class HitlDecisionRequest(BaseModel):
     decision: Literal["APPROVED", "REJECTED"]
+    approval_token: str = Field(
+        ...,
+        min_length=8,
+        max_length=256,
+        description="Per-review cryptographic approval token delivered to the reviewer.",
+    )
     reviewer_note: str = Field(default="", max_length=1000)

@@ -24,6 +24,18 @@ ENV/
 *.sqlite3-journal
 eval/results/*.json
 !eval/results/.gitkeep
+!eval/results/offline_eval_latest.json
+!eval/results/ragas_eval_latest.json
+
+# Terraform local state & plugin caches (NEVER commit tfstate or real tfvars!)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+!**/terraform.tfvars.example
+crash.log
+.terraform.lock.hcl
 
 # Testing & linting
 .pytest_cache/

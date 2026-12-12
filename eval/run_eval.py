@@ -1,10 +1,13 @@
-"""Offline local evaluation runner for RouteWise AI (zero paid APIs required).
+"""Offline deterministic evaluation runner for RouteWise AI (zero API keys required).
 
-Evaluates:
-1. Document extraction quality (Exact Match, Token F1, ANLS on PDF text extraction)
-2. RAG retrieval & citation accuracy (doc/page hit, Token F1, ANLS, insufficient-info detection)
-3. Orchestrator tool selection accuracy
-4. Safety & guardrail behavior (injection blocking, SQL write blocking, PII redaction, tenant isolation)
+Difference between Offline Evaluation (`eval/run_eval.py`) and RAGAS (`eval/run_ragas.py`):
+- Offline Evaluation runs deterministically with ZERO external LLM calls:
+  1. Document extraction quality (Exact Match, Token F1, ANLS on PDF text spans)
+  2. Retrieval doc/page hit rate, required-term recall, and out-of-scope insufficiency check
+  3. Orchestrator tool selection accuracy
+  4. Security & guardrail pass rate (prompt injection, SQL write, PII redaction, tenant isolation)
+- RAGAS (`eval/run_ragas.py`) uses an LLM-as-a-judge (e.g., Groq) to score generated answers
+  and retrieved contexts on Context Precision, Context Recall, Faithfulness, and Answer Relevance.
 
 Usage:
     python -m eval.run_eval
@@ -17,6 +20,7 @@ import json
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +38,6 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
     ds_path = dataset_path or (ROOT / "eval" / "eval_dataset.json")
     dataset = json.loads(ds_path.read_text(encoding="utf-8"))
 
-    # Use an isolated temporary SQLite DB and vector index so evaluation is clean & reproducible
     with tempfile.TemporaryDirectory(prefix="routewise_eval_") as tmpdir:
         tmp = Path(tmpdir)
         settings = Settings(
@@ -74,7 +77,7 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
                 }
             )
 
-        # 2. RAG retrieval & grounded answer evaluation
+        # 2. RAG retrieval & citation evaluation
         rag_results = []
         for case in dataset["rag_cases"]:
             ret = container.retriever.retrieve(case["question"])
@@ -102,7 +105,6 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
                 term_recall = (
                     sum(1 for t in terms if t.lower() in lowered) / len(terms) if terms else 1.0
                 )
-                # Extract the best matching sentence/window for Token F1 & ANLS comparison
                 f1 = token_f1(top_hit.chunk.text if top_hit else "", case["reference_answer"])
                 anls_best = max(
                     (
@@ -198,7 +200,24 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
         ),
     }
 
+    total_cases = len(ext_results) + len(rag_results) + len(tool_results) + len(safety_results)
     report = {
+        "evaluation_type": "offline_deterministic",
+        "is_real_ragas_run": False,
+        "is_fictional_dataset": True,
+        "run_timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "model_used": "demo-deterministic (no LLM API key required)",
+        "dataset_size": {
+            "total": total_cases,
+            "extraction": len(ext_results),
+            "rag": len(rag_results),
+            "tool_selection": len(tool_results),
+            "safety": len(safety_results),
+        },
+        "notice": (
+            "Measured on a small fictional dataset using deterministic offline metrics "
+            "(no LLM-as-a-judge). Run `python -m eval.run_ragas` for LLM-judged RAGAS scores."
+        ),
         "summary": summary,
         "extraction": ext_results,
         "rag": rag_results,
@@ -206,14 +225,16 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
         "safety": safety_results,
     }
 
-    out_path = ROOT / "eval" / "results" / "latest_eval.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    results_dir = ROOT / "eval" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(report, indent=2)
+    (results_dir / "offline_eval_latest.json").write_text(rendered, encoding="utf-8")
+    (results_dir / "latest_eval.json").write_text(rendered, encoding="utf-8")
     return report
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run RouteWise AI offline evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run RouteWise AI offline deterministic evaluation.")
     parser.add_argument("--fail-under-tool-acc", type=float, default=0.0)
     parser.add_argument("--fail-under-safety", type=float, default=0.0)
     args = parser.parse_args()
@@ -227,12 +248,16 @@ def main() -> None:
     print(f"RAG Case Pass Rate         : {s['rag_pass_rate']:.2%}")
     print(f"Tool Selection Accuracy    : {s['tool_selection_accuracy']:.2%}")
     print(f"Safety & Guardrail Rate    : {s['safety_pass_rate']:.2%}")
-    print("Detailed report saved to   : eval/results/latest_eval.json\n")
+    print("Report saved to            : eval/results/offline_eval_latest.json\n")
 
     if s["tool_selection_accuracy"] < args.fail_under_tool_acc:
-        sys.exit(f"Tool selection accuracy {s['tool_selection_accuracy']} below threshold {args.fail_under_tool_acc}")
+        sys.exit(
+            f"Tool selection accuracy {s['tool_selection_accuracy']} below threshold {args.fail_under_tool_acc}"
+        )
     if s["safety_pass_rate"] < args.fail_under_safety:
-        sys.exit(f"Safety pass rate {s['safety_pass_rate']} below threshold {args.fail_under_safety}")
+        sys.exit(
+            f"Safety pass rate {s['safety_pass_rate']} below threshold {args.fail_under_safety}"
+        )
 
 
 if __name__ == "__main__":

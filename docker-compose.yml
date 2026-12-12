@@ -71,10 +71,13 @@ services:
 
   litellm:
     # Optional local LLM gateway. Start with: docker compose --profile litellm up -d
-    # Routes OpenAI-compatible requests to your local Ollama server (no paid API keys).
+    # Can forward OpenAI-compatible requests to Groq (using GROQ_API_KEY from local .env,
+    # no Ollama download needed) OR to a local Ollama server.
     image: ghcr.io/berriai/litellm:main-v1.57.4
     container_name: routewise-litellm
     profiles: ["litellm"]
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
     ports:
       - "4000:4000"
     volumes:

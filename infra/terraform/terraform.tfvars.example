@@ -1,0 +1,29 @@
+# ==============================================================================
+# RouteWise AI — Example Terraform Variables (NO REAL CREDENTIALS)
+# ==============================================================================
+# Copy to `terraform.tfvars` (which is gitignored) ONLY if you ever choose to
+# plan/apply against your own AWS account. No cloud resources have been deployed.
+# ==============================================================================
+
+project_name = "routewise-ai"
+environment  = "dev"
+aws_region   = "us-east-1"
+
+vpc_cidr           = "10.20.0.0/16"
+availability_zones = ["us-east-1a", "us-east-1b"]
+enable_nat_gateway = true
+
+eks_kubernetes_version  = "1.31"
+eks_node_instance_types = ["t3.medium"]
+eks_node_desired_size   = 2
+eks_node_min_size       = 1
+eks_node_max_size       = 4
+
+rds_instance_class       = "db.t4g.micro"
+rds_allocated_storage_gb = 20
+rds_multi_az             = false
+
+enable_elasticache_redis = true
+redis_node_type          = "cache.t4g.micro"
+
+log_retention_days = 30

@@ -103,9 +103,23 @@ class Settings(BaseSettings):
     langsmith_hide_inputs: bool = False
     langsmith_hide_outputs: bool = False
 
-    # Human-in-the-loop thresholds
+    # Human-in-the-loop thresholds & reviewer email notification
     hitl_high_value_usd: float = 250000.0
     hitl_min_rag_confidence: float = 0.30
+    reviewer_email: str = ""
+    email_provider: Literal["simulated", "smtp"] = "simulated"
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+    frontend_base_url: str = "http://127.0.0.1:8501"
+    simulated_email_log_path: str = ".routewise_local/simulated_emails.jsonl"
+
+    def resolved_simulated_email_path(self) -> Path:
+        p = Path(self.simulated_email_log_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
 
     def resolved_sqlite_path(self) -> Path:
         p = Path(self.sqlite_db_path)

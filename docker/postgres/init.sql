@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS agent_state_snapshots (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 5. Human-in-the-Loop (HITL) Review Queue Placeholder
+-- 5. Human-in-the-Loop (HITL) Review Queue (token-protected approval)
 CREATE TABLE IF NOT EXISTS hitl_review_queue (
     review_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
     risk_reasons_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     status TEXT NOT NULL DEFAULT 'PENDING_REVIEW' CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')),
     reviewer_note TEXT NOT NULL DEFAULT '',
+    approval_token_hash TEXT NOT NULL DEFAULT '',
+    email_status TEXT NOT NULL DEFAULT 'NOT_SENT',
+    email_error TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

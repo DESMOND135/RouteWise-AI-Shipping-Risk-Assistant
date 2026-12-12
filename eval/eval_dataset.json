@@ -1,5 +1,5 @@
 {
-  "_notice": "FICTIONAL PROTOTYPE EVALUATION DATASET — FOR OFFLINE LOCAL BENCHMARKING ONLY.",
+  "_notice": "FICTIONAL SAMPLE EVALUATION DATASET — FOR LOCAL & CI BENCHMARKING ONLY. NOT REAL REGULATORY ADVICE.",
   "extraction_cases": [
     {
       "id": "ext-01",
@@ -29,7 +29,7 @@
       "question": "What documents are required for UN3480 lithium-ion battery packs entering the EU?",
       "expected_document": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
       "expected_page": 2,
-      "reference_answer": "UN 38.3 Test Summary, Multimodal Dangerous Goods Form DGD, Packing Instruction P903, and Class 9A container placarding",
+      "reference_answer": "Standalone UN3480 lithium-ion battery packs entering the EU require a valid signed UN 38.3 Test Summary, a completed Multimodal Dangerous Goods Form (DGD) declaring net battery weight, Watt-hour rating, and Packing Instruction P903 compliance, plus Class 9A container placarding on all four sides when gross hazmat weight exceeds 1,000 kg.",
       "required_terms": ["un 38.3", "dgd", "p903", "class 9"]
     },
     {
@@ -37,7 +37,7 @@
       "question": "What is the US CBP ISF 10+2 filing deadline and liquidated damages penalty?",
       "expected_document": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
       "expected_page": 1,
-      "reference_answer": "24 hours before cargo is laden aboard the vessel; liquidated damages of USD 5,000 per violation up to USD 10,000 per shipment",
+      "reference_answer": "Importers must transmit the ISF 10+2 filing to US CBP no later than 24 hours before cargo is laden aboard the vessel at the foreign port. Missing or inaccurate manufacturer addresses trigger HOLD_ISF_DISCREPANCY and potential liquidated damages of USD 5,000 per violation up to USD 10,000 per shipment.",
       "required_terms": ["24 hours", "5,000", "10,000"]
     },
     {
@@ -45,11 +45,27 @@
       "question": "What export control documents are required for dual-use high-technology goods like optical sensors or lithography mirrors?",
       "expected_document": "FICTIONAL_Sanctions_and_DualUse_Screening_Policy_2026.pdf",
       "expected_page": 2,
-      "reference_answer": "End-User Certificate EUC, Export Control Classification Number ECCN, and human trade compliance officer sign-off",
+      "reference_answer": "Dual-use high-technology goods such as precision optical sensors (HS 9031.49.90) and semiconductor lithography mirrors (HS 9001.90.00) require an End-User Certificate (EUC), an Export Control Classification Number (ECCN), confirmation of an export license or license exception, and final release sign-off by a qualified human trade compliance officer.",
       "required_terms": ["euc", "eccn", "human"]
     },
     {
       "id": "rag-04",
+      "question": "What actions are required when a vessel carrying Class 3 or Class 9 dangerous goods faces severe storms above 40 knots?",
+      "expected_document": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
+      "expected_page": 2,
+      "reference_answer": "When gale-force winds exceed 40 knots or waves exceed 5.0 meters, operations teams must verify container lashing and under-deck stowage with the carrier, notify the destination port hazmat coordinator if ETA shifts by more than 24 hours, and escalate combined Hazmat, Severe Weather, and High-Value (> USD 250,000) shipments to a senior human risk reviewer.",
+      "required_terms": ["lashing", "24 hours", "human"]
+    },
+    {
+      "id": "rag-05",
+      "question": "What documents are required for Class 3 flammable liquid UN1993 shipments arriving at the Port of New York?",
+      "expected_document": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
+      "expected_page": 3,
+      "reference_answer": "Class 3 flammable liquid UN1993 shipments arriving at the Port of New York / New Jersey require an IMDG Dangerous Goods Declaration, a Safety Data Sheet (SDS) listing closed-cup flash point in degrees Celsius, a 24-hour US emergency response telephone number such as CHEMTREC, and a Container Packing Certificate prior to terminal gate-in.",
+      "required_terms": ["imdg", "sds", "flash point", "chemtrec"]
+    },
+    {
+      "id": "rag-06",
       "question": "What customs paperwork is needed to export orbital space tourism rockets to Mars?",
       "expected_document": null,
       "expected_page": null,

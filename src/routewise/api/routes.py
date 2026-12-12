@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from routewise import __version__
 from routewise.api.dependencies import AppContainer, build_container
 from routewise.config import Settings
+from routewise.hitl.review_queue import ReviewAlreadyDecidedError, ReviewAuthorizationError
 from routewise.observability.logging_config import get_logger
 from routewise.schemas import (
     ChatRequest,
@@ -36,6 +37,7 @@ from routewise.schemas import (
     HealthResponse,
     HitlDecisionRequest,
     HitlReviewItem,
+    HitlReviewStatusPublic,
     ShipmentInvalidateResponse,
 )
 from routewise.security.guardrails import validate_identifier
@@ -268,6 +270,63 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         t_id = validate_identifier(tenant_id, "tenant_id")
         return c.hitl_queue.list_reviews(tenant_id=t_id)
 
+    @app.get("/api/v1/reviews/simulated-emails", tags=["hitl"])
+    async def list_simulated_review_emails(
+        request: Request,
+        tenant_id: str = Query(default="tenant-acme"),
+    ) -> dict:
+        """Local dev helper returning simulated reviewer emails when EMAIL_PROVIDER=simulated."""
+        c = _container(request)
+        t_id = validate_identifier(tenant_id, "tenant_id")
+        if c.settings.email_provider != "simulated":
+            return {"email_provider": c.settings.email_provider, "emails": []}
+        all_emails = c.hitl_queue.notifier.list_simulated_emails(limit=25)
+        scoped = [e for e in all_emails if e.get("tenant_id") == t_id]
+        return {"email_provider": "simulated", "emails": scoped}
+
+    @app.get(
+        "/api/v1/reviews/{review_id}/status",
+        response_model=HitlReviewStatusPublic,
+        tags=["hitl"],
+    )
+    async def get_review_status(
+        review_id: str,
+        request: Request,
+        tenant_id: str = Query(default="tenant-acme"),
+    ) -> HitlReviewStatusPublic:
+        c = _container(request)
+        t_id = validate_identifier(tenant_id, "tenant_id")
+        r_id = validate_identifier(review_id, "review_id")
+        pub = c.hitl_queue.get_public_status(tenant_id=t_id, review_id=r_id)
+        if not pub:
+            raise HTTPException(status_code=404, detail="Review item not found for this organization.")
+        return pub
+
+    @app.get(
+        "/api/v1/reviews/{review_id}/inspect",
+        response_model=HitlReviewItem,
+        tags=["hitl"],
+    )
+    async def inspect_review_with_token(
+        review_id: str,
+        request: Request,
+        tenant_id: str = Query(default="tenant-acme"),
+        token: str = Query(default=""),
+    ) -> HitlReviewItem:
+        c = _container(request)
+        t_id = validate_identifier(tenant_id, "tenant_id")
+        r_id = validate_identifier(review_id, "review_id")
+        provided = request.headers.get("X-Reviewer-Token") or token
+        try:
+            item = c.hitl_queue.get_review_with_token(
+                tenant_id=t_id, review_id=r_id, approval_token=provided
+            )
+        except ReviewAuthorizationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not item:
+            raise HTTPException(status_code=404, detail="Review item not found for this organization.")
+        return item
+
     @app.post("/api/v1/reviews/{review_id}/decision", response_model=HitlReviewItem, tags=["hitl"])
     async def decide_review(
         review_id: str,
@@ -278,14 +337,20 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         c = _container(request)
         t_id = validate_identifier(tenant_id, "tenant_id")
         r_id = validate_identifier(review_id, "review_id")
-        updated = c.hitl_queue.record_decision(
-            tenant_id=t_id,
-            review_id=r_id,
-            decision=body.decision,
-            reviewer_note=body.reviewer_note,
-        )
+        try:
+            updated = c.hitl_queue.record_decision(
+                tenant_id=t_id,
+                review_id=r_id,
+                decision=body.decision,
+                approval_token=body.approval_token,
+                reviewer_note=body.reviewer_note,
+            )
+        except ReviewAuthorizationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ReviewAlreadyDecidedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not updated:
-            raise HTTPException(status_code=404, detail="Review item not found for this tenant.")
+            raise HTTPException(status_code=404, detail="Review item not found for this organization.")
         return updated
 
     return app

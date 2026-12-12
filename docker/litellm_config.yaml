@@ -1,18 +1,29 @@
 # ==============================================================================
-# Optional Local LiteLLM Proxy Configuration (Zero Paid API Keys)
+# Optional Local LiteLLM Proxy Configuration (Zero Paid API Keys Required)
 # ==============================================================================
-# Start with: docker compose --profile litellm up -d
-# Then set in .env:
-#   LLM_PROVIDER=litellm
-#   LLM_BASE_URL=http://localhost:4000/v1
-#   LLM_MODEL=routewise-local-chat
+# NOTE: LiteLLM is OPTIONAL and is NOT running by default.
+# By default, RouteWise's Python `LLMGateway` calls Groq directly over HTTPS
+# (`https://api.groq.com/openai/v1`) or runs in offline `demo` mode.
 #
-# Prerequisite: Ollama must be running locally on port 11434 with the model
-# pulled (e.g., `ollama pull llama3.2:3b`).
+# Option A (Hosted Groq Free Tier — NO Ollama model download needed):
+#   1. Pass your local GROQ_API_KEY into the container environment (never hardcode it here).
+#   2. Start with: docker compose --profile litellm up -d
+#   3. In `.env`, set:
+#        LLM_PROVIDER=litellm
+#        LLM_BASE_URL=http://localhost:4000/v1
+#        LLM_MODEL=routewise-groq-chat
+#
+# Option B (Local Ollama — requires pulling an Ollama model locally):
+#   Use model_name `routewise-local-ollama` below.
 # ==============================================================================
 
 model_list:
-  - model_name: routewise-local-chat
+  - model_name: routewise-groq-chat
+    litellm_params:
+      model: groq/openai/gpt-oss-120b
+      api_key: os.environ/GROQ_API_KEY
+
+  - model_name: routewise-local-ollama
     litellm_params:
       model: ollama_chat/llama3.2:3b
       api_base: http://host.docker.internal:11434

@@ -34,6 +34,9 @@ def test_settings(tmp_path: Path) -> Settings:
         langsmith_tracing=False,
         max_agent_steps=5,
         tool_timeout_seconds=5.0,
+        reviewer_email="reviewer-test@example.invalid",
+        email_provider="simulated",
+        simulated_email_log_path=str(tmp_path / "simulated_emails.jsonl"),
     )
 
 
