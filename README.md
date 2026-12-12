@@ -375,21 +375,142 @@ Because RouteWise has a **separate Streamlit frontend** and **FastAPI backend**,
 
 ## 12. Project File Guide
 
-- [app.py](app.py) — Streamlit frontend entry point (clean User View + opt-in Developer / Admin View with Evaluation Results & HITL queue).
+### Repository Folder Structure
+
+```text
+ROUTEWISE/
+├── app.py                                      # Streamlit frontend entry point (JWT login, chat UI, admin/dev view)
+├── main.py                                     # FastAPI backend entry point (HTTP JSON + SSE streaming API)
+├── Dockerfile                                  # Multi-target Docker build (backend FastAPI + frontend Streamlit)
+├── .dockerignore                               # Excludes .env, secrets, venvs, and local state from Docker images
+├── docker-compose.yml                          # Optional local PostgreSQL, Redis Stack, Weaviate, and LiteLLM stack
+├── render.yaml                                 # Render Free Web Service deployment blueprint (FastAPI backend)
+├── pyproject.toml                              # Package metadata, Ruff config, and full project dependencies
+├── requirements.txt                            # Lean Streamlit Community Cloud frontend dependencies
+├── requirements-backend.txt                    # Full FastAPI backend runtime dependencies (Docker / Render)
+├── requirements-dev.txt                        # Local development, CI, Pytest, Ruff, and RAGAS dependencies
+├── .env.example                                # Placeholder-only environment template (never contains real secrets)
+├── .gitignore                                  # Excludes .env, .routewise_local/, .venv/, and Terraform state
+├── README.md                                   # Complete architecture, setup, deployment, and interview guide
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                              # Main CI/CD: Ruff, Pytest, offline eval + artifact, Docker build, Terraform validate
+│       └── ragas-eval.yml                      # Separate manual RAGAS workflow using GitHub Actions GROQ_API_KEY secret
+├── data/
+│   ├── shipments/
+│   │   ├── sample_shipments.json               # 7 clearly labelled fictional maritime dairy reefer shipments
+│   │   └── sample_shipments.csv                # Tabular export of the same fictional dairy shipments
+│   └── compliance_docs/
+│       ├── FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf          # Fictional dairy temperature & excursion SOP
+│       ├── FICTIONAL_Dairy_Import_Health_Docs_Guide_2026.pdf         # Fictional veterinary cert & cold-chain hold guide
+│       ├── FICTIONAL_Reefer_Failure_and_Storm_Contingency_SOP_2026.pdf # Fictional compressor fault & storm escalation SOP
+│       └── FICTIONAL_Dairy_Quality_and_Human_Review_Policy_2026.pdf  # Fictional HITL triggers & notification policy
+├── docker/
+│   ├── litellm_config.yaml                     # Optional LiteLLM proxy config (Groq & Ollama model routing)
+│   └── postgres/
+│       └── init.sql                            # Local PostgreSQL schema + read-only `routewise_readonly` role
+├── scripts/
+│   ├── generate_sample_docs.py                 # Generates the 4 clearly watermarked fictional dairy PDFs
+│   ├── load_shipments.py                       # Seeds fictional dairy shipments into PostgreSQL or SQLite
+│   ├── ingest_docs.py                          # Offline RAG ingestion CLI (PDF -> text -> chunks -> embed -> index)
+│   └── send_test_review_email.py               # Sends one test HITL notification and reports SMTP acceptance
+├── src/
+│   └── routewise/
+│       ├── config.py                           # Typed Pydantic Settings loaded from environment / .env
+│       ├── schemas.py                          # Request/response schemas (Chat, Auth/JWT, Conversations, HITL, Health)
+│       ├── agent/
+│       │   └── orchestrator.py                 # Single-agent LangGraph StateGraph (non-streaming + SSE streaming)
+│       ├── api/
+│       │   ├── dependencies.py                 # AppContainer wiring storage, auth, RAG, cache, HITL, LLM, and agent
+│       │   └── routes.py                       # FastAPI endpoints, JWT enforcement, CORS, and SSE keep-alive streaming
+│       ├── auth/
+│       │   └── local_auth.py                   # HS256 JWT auth, salted PBKDF2 password hashes, and DB token revocation
+│       ├── cache/
+│       │   └── semantic_cache.py               # Tenant/user-isolated semantic cache (memory + Redis Stack) & invalidation
+│       ├── hitl/
+│       │   ├── notifier.py                     # Sanitized reviewer email alerts (simulated outbox + free Gmail SMTP)
+│       │   └── review_queue.py                 # Dairy cold-chain risk triggers & SHA-256 token-protected review queue
+│       ├── llm/
+│       │   └── gateway.py                      # Python LLMGateway (Groq tool calling & streaming, Ollama, LiteLLM, demo)
+│       ├── mcp_servers/
+│       │   └── weather_mcp_server.py           # Local stdio FastMCP weather server returning mock port forecasts
+│       ├── observability/
+│       │   ├── logging_config.py               # Structured JSON logger with automatic secret & PII regex scrubbing
+│       │   └── tracing.py                      # Optional anonymized LangSmith tracing integration
+│       ├── rag/
+│       │   ├── embeddings.py                   # Zero-download 384-d HashingEmbedder + optional local embedders
+│       │   ├── ingestion.py                    # Offline PDF text extraction (page-preserving), chunking & indexing
+│       │   ├── retriever.py                    # Online hybrid retrieval (dense + BM25), reranking & sufficiency gating
+│       │   └── vector_store.py                 # LocalHybridVectorStore (default) + optional Weaviate store
+│       ├── security/
+│       │   └── guardrails.py                   # Input validation, injection/SQL-write blocking, and PII redaction
+│       ├── storage/
+│       │   ├── database.py                     # SQLite & cloud PostgreSQL auto-schema + DB-enforced read-only connections
+│       │   ├── shipment_repo.py                # Tenant-scoped read-only parameterized dairy shipment queries
+│       │   └── conversation_repo.py            # Per-user/tenant conversation history, rolling summaries & agent state
+│       └── tools/
+│           ├── shipment_tool.py                # Read-only dairy shipment lookup & cold-chain alert filter tool
+│           ├── compliance_tool.py              # Hybrid compliance RAG tool returning grounded excerpts & citations
+│           ├── weather_tool.py                 # Marine weather tool (mock, local MCP, optional Open-Meteo / OpenWeather)
+│           └── web_search_tool.py              # Maritime advisory search tool (mock default, optional Tavily)
+├── eval/
+│   ├── eval_dataset.json                       # 17 fictional maritime dairy evaluation cases (extraction, RAG, tools, safety)
+│   ├── metrics.py                              # Exact Match, Token F1, and ANLS metric implementations
+│   ├── run_eval.py                             # Offline deterministic evaluation suite (zero API keys)
+│   ├── run_ragas.py                            # Main RAGAS LLM-as-a-judge suite (exact model contexts + error capture)
+│   └── results/
+│       ├── offline_eval_latest.json            # Latest saved offline evaluation results
+│       └── ragas_eval_latest.json              # Latest saved real Groq RAGAS evaluation results (5/5 scored)
+├── tests/
+│   ├── conftest.py                             # Shared pytest fixtures (isolated SQLite, local index, JWT auth client)
+│   ├── test_agent_and_tools.py                 # LangGraph routing, step limits, timeouts, greetings, and MCP weather tests
+│   ├── test_api_endpoints.py                   # FastAPI health, chat, SSE streaming, cache invalidation & review tests
+│   ├── test_eval_and_ragas.py                  # Offline eval, RAGAS embeddings adapter, error capture & null-safety tests
+│   ├── test_groq_and_langsmith.py              # Groq tool calling, 429 fallback, streaming & LangSmith PII scrubbing tests
+│   ├── test_guardrails.py                      # Prompt injection, SQL-write blocking, PII redaction & cached output tests
+│   ├── test_hitl_workflow.py                   # Token-protected HITL approve/reject, replay 409 & SMTP failure tests
+│   ├── test_rag_pipeline.py                    # PDF extraction, hybrid retrieval citations & out-of-scope refusal tests
+│   ├── test_semantic_cache.py                  # Semantic cache tenant/user isolation, TTL expiry & invalidation tests
+│   ├── test_storage_and_shipments.py           # DB-level read-only enforcement, tenant isolation & dairy schema tests
+│   └── test_user_isolation.py                  # 4-user JWT login, expired/tampered JWT 401, UI & API 403 isolation tests
+└── infra/
+    └── terraform/                              # Validated, UNDEPLOYED AWS production Infrastructure-as-Code ($0 spend)
+        ├── README.md                           # Terraform architecture, estimated AWS costs & deployment prerequisites
+        ├── versions.tf                         # Terraform & AWS provider version constraints
+        ├── providers.tf                        # AWS provider configuration and default tags
+        ├── variables.tf                        # Configurable cluster, network, and database input variables
+        ├── main.tf                             # Root module wiring VPC, IAM, ECR, EKS, data stores & monitoring
+        ├── outputs.tf                          # Cluster, repository, and endpoint outputs
+        ├── terraform.tfvars.example            # Placeholder variable values (no credentials)
+        └── modules/
+            ├── network/                        # Multi-AZ VPC, public/private subnets, NAT gateways & security groups
+            ├── iam/                            # EKS cluster/node IAM roles and IRSA least-privilege policies
+            ├── ecr/                            # Private encrypted ECR container repositories
+            ├── eks/                            # Amazon EKS control plane and managed worker node group
+            ├── data_stores/                    # Private RDS PostgreSQL (AWS-managed password) & optional ElastiCache Redis
+            └── observability_secrets/          # AWS Secrets Manager containers (no values) & CloudWatch Logs/dashboard
+```
+
+### Detailed Module Explanations
+
+- [app.py](app.py) — Streamlit frontend entry point (JWT login gate, clean User View, and admin/local Developer View with Evaluation Results & HITL queue).
 - [main.py](main.py) — FastAPI backend entry point exposing the HTTP/SSE app.
+- [Dockerfile](Dockerfile), [render.yaml](render.yaml), [requirements.txt](requirements.txt), [requirements-backend.txt](requirements-backend.txt), [requirements-dev.txt](requirements-dev.txt) — Multi-target container build, Render Free Web Service Blueprint, and split dependency files (lean root `requirements.txt` for Streamlit Community Cloud).
 - [src/routewise/config.py](src/routewise/config.py) & [.env.example](.env.example) — Typed environment settings and placeholder-only template.
+- [src/routewise/auth/local_auth.py](src/routewise/auth/local_auth.py) — HS256 JWT authentication, salted PBKDF2-SHA256 password hashing for 4 demo accounts (`user1`–`user4`), and database-backed token revocation on logout.
 - [src/routewise/agent/orchestrator.py](src/routewise/agent/orchestrator.py) — Single-agent LangGraph `StateGraph` orchestrator (`run` + `run_stream`).
 - [src/routewise/llm/gateway.py](src/routewise/llm/gateway.py) — Python `LLMGateway` (Groq native tool calling & token streaming, Ollama, LiteLLM, Demo mode).
 - [src/routewise/tools/](src/routewise/tools/) — `shipment_tool.py`, `compliance_tool.py`, `weather_tool.py`, `web_search_tool.py`.
 - [src/routewise/mcp_servers/weather_mcp_server.py](src/routewise/mcp_servers/weather_mcp_server.py) — Runnable local stdio MCP server returning mock port weather.
 - [src/routewise/rag/](src/routewise/rag/) — Separated offline `ingestion.py`, online `retriever.py`, `embeddings.py`, and `vector_store.py` (LocalHybrid + Weaviate).
-- [src/routewise/storage/](src/routewise/storage/) — `database.py` (SQLite `?mode=ro` + PostgreSQL), `shipment_repo.py`, `conversation_repo.py`.
+- [src/routewise/storage/](src/routewise/storage/) — `database.py` (SQLite `?mode=ro` + cloud-ready PostgreSQL auto-schema), `shipment_repo.py`, `conversation_repo.py`.
 - [src/routewise/cache/semantic_cache.py](src/routewise/cache/semantic_cache.py) — Tenant/user-isolated semantic cache (in-memory + Redis Stack/plain Redis) with shipment-ID invalidation.
 - [src/routewise/security/guardrails.py](src/routewise/security/guardrails.py) — Input validation, injection/SQL-write blocking, and PII/secret redaction on fresh & cached outputs.
-- [src/routewise/hitl/review_queue.py](src/routewise/hitl/review_queue.py) — High-risk/low-confidence triggers and local review queue.
+- [src/routewise/hitl/](src/routewise/hitl/) — Dairy cold-chain escalation rules, token-protected review queue (`review_queue.py`), and sanitized simulated/SMTP email notifications (`notifier.py`).
 - [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging (`logging_config.py`) and anonymized LangSmith tracing (`tracing.py`).
-- [eval/](eval/) — Fictional benchmark dataset (`eval_dataset.json`), `metrics.py` (EM/F1/ANLS), `run_eval.py` (offline), `run_ragas.py` (main RAGAS), and `results/`.
-- [tests/](tests/) — 43 unit & integration tests across 10 test modules (including `test_user_isolation.py` covering 4-user local-dev login, salted password hashing, logout revocation, API + Streamlit UI isolation, and `HTTP 401`/`403` denial).
+- [scripts/](scripts/) — Helper CLIs to generate fictional dairy PDFs, seed shipments, ingest RAG documents, and send a test reviewer email.
+- [eval/](eval/) — Fictional dairy benchmark dataset (`eval_dataset.json`), `metrics.py` (EM/F1/ANLS), `run_eval.py` (offline), `run_ragas.py` (main RAGAS), and `results/`.
+- [tests/](tests/) — 44 unit & integration tests across 10 test modules (including `test_user_isolation.py` covering 4-user HS256 JWT login, expired/tampered JWT `401`, logout revocation, API + Streamlit UI isolation, and `HTTP 403` denial).
 - [infra/terraform/](infra/terraform/) — Validated, undeployed modular AWS production IaC + cost/prerequisite guide.
 - [docker-compose.yml](docker-compose.yml) & [docker/](docker/) — Optional local PostgreSQL (`init.sql` with `routewise_readonly`), Redis Stack, Weaviate, and LiteLLM proxy config.
 
@@ -415,5 +536,5 @@ Because RouteWise has a **separate Streamlit frontend** and **FastAPI backend**,
 
 ### Implemented Locally vs. Production Improvements
 
-- **Implemented & Verified Locally:** Clean user/dev Streamlit UI, FastAPI JSON + genuine Groq SSE streaming, LangGraph orchestrator, SQLite read-only storage + conversation resume, local hybrid RAG with citations & insufficiency gating, semantic cache + shipment invalidation, guardrails, HITL queue placeholder, LangSmith anonymized tracing, offline eval + live Groq RAGAS, 36 tests, GitHub Actions CI, and validated AWS Terraform IaC.
+- **Implemented & Verified Locally:** Clean user/dev Streamlit UI with HS256 JWT login & 4-user isolation, FastAPI JSON + genuine Groq SSE streaming, LangGraph orchestrator, SQLite/PostgreSQL read-only storage + conversation resume, local hybrid RAG on fictional dairy SOPs with citations & insufficiency gating, semantic cache + shipment invalidation, guardrails, token-protected HITL review + simulated/SMTP email alerts, LangSmith anonymized tracing, offline eval + completed 5/5 live Groq RAGAS, 44 tests, GitHub Actions CI/CD (with Docker builds), Render blueprint, and validated AWS Terraform IaC.
 - **Next Steps for Real Production:** Deploy Terraform to AWS (EKS + RDS PostgreSQL with RLS + Secrets Manager + CloudWatch/Grafana), replace simplified sidebar auth with OIDC/JWT, wire Debezium CDC for automatic cache invalidation, upgrade to semantic embeddings + CrossEncoder/PaddleOCR/VLM for scanned/complex PDFs, add live commercial weather/AIS/Tavily feeds, and expand HITL into an RBAC approval workflow with SLAs.
