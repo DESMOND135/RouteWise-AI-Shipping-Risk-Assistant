@@ -205,15 +205,28 @@ class ReviewEmailNotifier:
         email_msg.set_content(body)
 
         try:
-            with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=10) as server:
+            with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=15) as server:
+                server.ehlo()
                 if self.settings.smtp_use_tls:
                     server.starttls()
+                    server.ehlo()
                 server.login(username, password)
-                server.send_message(email_msg)
+                refused = server.send_message(email_msg)
+            if refused:
+                msg = f"SMTP server refused recipient ({len(refused)} refused)."
+                logger.error("HITL SMTP recipient refused for review_id=%s: %s", review_id, msg)
+                return EmailDeliveryResult(
+                    status="FAILED",
+                    recipient_masked=_mask_email(recipient),
+                    review_url=review_url,
+                    error=msg,
+                )
             logger.info(
-                "Sent real SMTP HITL email for review_id=%s to=%s",
+                "SMTP server accepted HITL email for review_id=%s to=%s via %s:%s",
                 review_id,
                 _mask_email(recipient),
+                self.settings.smtp_host,
+                self.settings.smtp_port,
                 extra={"event": "hitl_email_sent"},
             )
             return EmailDeliveryResult(

@@ -1,0 +1,20 @@
+# Exclude secrets, local runtime artifacts, caches, and virtualenvs from Docker images
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+.routewise_local/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.sqlite*
+infra/terraform/.terraform/
+infra/terraform/*.tfstate*
+infra/terraform/terraform.tfvars
+*.log

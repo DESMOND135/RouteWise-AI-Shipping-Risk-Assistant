@@ -48,10 +48,10 @@ class ChatRequest(BaseModel):
         description="Optional existing conversation ID to resume a thread.",
     )
     user_id: str = Field(
-        default="alice-ops",
+        default="user1",
         min_length=1,
         max_length=64,
-        description="Local dev user identifier (simplified prototype auth).",
+        description="Local user identifier (overridden server-side by verified session token).",
     )
     tenant_id: str = Field(
         default="tenant-acme",
@@ -156,6 +156,7 @@ class HitlReviewStatusPublic(BaseModel):
     risk_reasons: list[str] = Field(default_factory=list)
     reviewer_note: str = ""
     email_status: str = "NOT_SENT"
+    email_error: str = ""
     approved_answer: str | None = None
     updated_at: str
 
@@ -169,3 +170,24 @@ class HitlDecisionRequest(BaseModel):
         description="Per-review cryptographic approval token delivered to the reviewer.",
     )
     reviewer_note: str = Field(default="", max_length=1000)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class AuthUserResponse(BaseModel):
+    username: str
+    display_name: str
+    tenant_id: str
+    expires_at: str
+
+
+class LoginResponse(BaseModel):
+    session_token: str
+    user: AuthUserResponse
+    notice: str = (
+        "LOCAL DEVELOPMENT ONLY: This local session is for testing per-user conversation "
+        "isolation on your machine and is NOT a complete production authentication system."
+    )

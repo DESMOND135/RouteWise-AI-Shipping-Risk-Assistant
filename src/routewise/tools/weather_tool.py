@@ -26,15 +26,16 @@ logger = get_logger("routewise.tools.weather_tool")
 
 _PORT_COORDS: dict[str, tuple[float, float]] = {
     "rotterdam": (51.9244, 4.4777),
-    "shanghai": (31.2304, 121.4737),
+    "auckland": (-36.8485, 174.7633),
+    "piraeus": (37.9420, 23.6462),
+    "cork": (51.8985, -8.4756),
+    "genoa": (44.4056, 8.9463),
     "los angeles": (33.7405, -118.2719),
     "long beach": (33.7542, -118.2165),
     "hamburg": (53.5511, 9.9937),
     "singapore": (1.2644, 103.8220),
     "new york": (40.6681, -74.0451),
     "antwerp": (51.2602, 4.4028),
-    "mumbai": (18.9490, 72.9492),
-    "shenzhen": (22.5431, 114.0579),
 }
 
 

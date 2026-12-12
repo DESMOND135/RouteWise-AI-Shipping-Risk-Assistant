@@ -1,14 +1,16 @@
-"""FastAPI application factory and endpoints (JSON + true SSE token streaming).
+"""FastAPI application factory and endpoints (local session auth + JSON + true SSE streaming).
 
-Server-Sent Events (SSE) & Output Guardrails Note:
-- `POST /api/v1/chat/stream` streams Server-Sent Events (`status`, `tool_trace`,
-  `chunk`, `complete`) as tokens arrive from the LLM via `ChatOpenAI.stream()`
-  (or progressive chunks in offline demo mode).
-- Output guardrails operate in two layers during streaming:
-  1. Per-chunk PII/secret redaction runs before each SSE `chunk` event is yielded.
-  2. Full-answer output checks (`check_output`) run after the complete response is
-     assembled, and the final `complete` event delivers the authoritative verified
-     text so cross-chunk safety/redaction rules are still enforced.
+Authentication & Isolation Design (Local Development):
+- `POST /api/v1/auth/login` verifies salted PBKDF2-SHA256 password hashes in `local_users`
+  and issues a server-side session token stored hashed in `local_sessions`.
+- All chat, conversation, shipment, cache-invalidation, and user review-status endpoints
+  verify `Authorization: Bearer <token>` (or `X-Session-Token`) server-side and derive
+  `(tenant_id, user_id)` authoritatively from the verified session — NEVER trusting a
+  user_id or tenant_id supplied in the request body or query parameters.
+- Cross-user conversation access attempts (e.g., `user2` supplying `user1`'s
+  `conversation_id`) are explicitly denied with `HTTP 403 Forbidden`.
+- NOTE: This local session mechanism is strictly a local-development feature for testing
+  multi-user conversation isolation and is NOT a complete production authentication system.
 """
 
 from __future__ import annotations
@@ -25,10 +27,16 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from routewise import __version__
 from routewise.api.dependencies import AppContainer, build_container
+from routewise.auth.local_auth import (
+    AuthSession,
+    InvalidCredentialsError,
+    SessionAuthenticationError,
+)
 from routewise.config import Settings
 from routewise.hitl.review_queue import ReviewAlreadyDecidedError, ReviewAuthorizationError
 from routewise.observability.logging_config import get_logger
 from routewise.schemas import (
+    AuthUserResponse,
     ChatRequest,
     ChatResponse,
     ComponentHealth,
@@ -38,15 +46,26 @@ from routewise.schemas import (
     HitlDecisionRequest,
     HitlReviewItem,
     HitlReviewStatusPublic,
+    LoginRequest,
+    LoginResponse,
     ShipmentInvalidateResponse,
 )
 from routewise.security.guardrails import validate_identifier
+from routewise.storage.conversation_repo import ConversationAccessError
 
 logger = get_logger("routewise.api.routes")
 
 
 def _sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+def _extract_session_token(request: Request) -> str | None:
+    auth_hdr = request.headers.get("Authorization") or ""
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    x_tok = request.headers.get("X-Session-Token")
+    return x_tok.strip() if x_tok else None
 
 
 def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) -> FastAPI:
@@ -56,12 +75,13 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         yield
 
     app = FastAPI(
-        title="RouteWise AI — International Shipping Risk Assistant (Local Prototype)",
+        title="RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant",
         version=__version__,
         description=(
-            "Local prototype combining fictional shipment records, sample compliance RAG, "
-            "mock/optional weather & web advisories, semantic caching, and a single-agent "
-            "LangGraph orchestrator."
+            "Local prototype for sea-freight dairy cold-chain risk assistance combining "
+            "fictional dairy shipment records, fictional cold-chain compliance RAG, "
+            "mock/optional marine weather & web advisories, local-dev session auth, "
+            "semantic caching, and a single-agent LangGraph orchestrator."
         ),
         lifespan=lifespan,
     )
@@ -77,13 +97,50 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     def _container(request: Request) -> AppContainer:
         return request.app.state.container
 
+    def _require_verified_session(
+        request: Request,
+        fallback_tenant: str | None = None,
+        fallback_user: str | None = None,
+    ) -> tuple[str, str]:
+        """Return authoritative `(tenant_id, user_id)` from the server-side session.
+
+        When a session token is provided, or when `local_auth_required=True` (default),
+        the backend ALWAYS verifies the token against `local_sessions` and IGNORES any
+        frontend-supplied `user_id` or `tenant_id`.
+        """
+        c = _container(request)
+        token = _extract_session_token(request)
+        if token or c.settings.local_auth_required:
+            sess: AuthSession = c.auth_service.verify_session(token)
+            return sess.tenant_id, sess.username
+        # Legacy test-only fallback when local_auth_required is explicitly disabled
+        t_id = validate_identifier(fallback_tenant or "tenant-acme", "tenant_id")
+        u_id = validate_identifier(fallback_user or "user1", "user_id")
+        return t_id, u_id
+
     @app.exception_handler(ValueError)
     async def value_error_handler(_request: Request, exc: ValueError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @app.exception_handler(InvalidCredentialsError)
+    async def invalid_creds_handler(_request: Request, exc: InvalidCredentialsError):
+        return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+    @app.exception_handler(SessionAuthenticationError)
+    async def session_auth_handler(_request: Request, exc: SessionAuthenticationError):
+        return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+    @app.exception_handler(ConversationAccessError)
+    async def conversation_access_error_handler(_request: Request, exc: ConversationAccessError):
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+
     @app.exception_handler(Exception)
     async def generic_error_handler(_request: Request, exc: Exception):
-        logger.error("Unhandled API exception (%s)", type(exc).__name__, extra={"error_type": type(exc).__name__})
+        logger.error(
+            "Unhandled API exception (%s)",
+            type(exc).__name__,
+            extra={"error_type": type(exc).__name__},
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -94,6 +151,58 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             },
         )
 
+    # ------------------------------------------------------------------
+    # Local-development authentication endpoints (NOT production auth)
+    # ------------------------------------------------------------------
+    @app.get("/api/v1/auth/dev-accounts", tags=["auth"])
+    async def list_local_dev_accounts(request: Request) -> dict:
+        """Return non-sensitive local-dev account metadata (APP_ENV=local only; never passwords)."""
+        c = _container(request)
+        if not c.auth_service.is_local_dev_env:
+            raise HTTPException(
+                status_code=404,
+                detail="Local-development test accounts are disabled outside APP_ENV=local.",
+            )
+        return {
+            "app_env": c.settings.app_env,
+            "local_dev_only": True,
+            "accounts": c.auth_service.list_dev_accounts(),
+        }
+
+    @app.post("/api/v1/auth/login", response_model=LoginResponse, tags=["auth"])
+    async def login(payload: LoginRequest, request: Request) -> LoginResponse:
+        c = _container(request)
+        token, sess = c.auth_service.login(payload.username, payload.password)
+        return LoginResponse(
+            session_token=token,
+            user=AuthUserResponse(
+                username=sess.username,
+                display_name=sess.display_name,
+                tenant_id=sess.tenant_id,
+                expires_at=sess.expires_at,
+            ),
+        )
+
+    @app.get("/api/v1/auth/me", response_model=AuthUserResponse, tags=["auth"])
+    async def auth_me(request: Request) -> AuthUserResponse:
+        c = _container(request)
+        sess = c.auth_service.verify_session(_extract_session_token(request))
+        return AuthUserResponse(
+            username=sess.username,
+            display_name=sess.display_name,
+            tenant_id=sess.tenant_id,
+            expires_at=sess.expires_at,
+        )
+
+    @app.post("/api/v1/auth/logout", tags=["auth"])
+    async def logout(request: Request) -> dict:
+        c = _container(request)
+        revoked = c.auth_service.logout(_extract_session_token(request))
+        return {"logged_out": True, "session_revoked": revoked}
+
+    # ------------------------------------------------------------------
+    # System health
+    # ------------------------------------------------------------------
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health(request: Request) -> HealthResponse:
         c = _container(request)
@@ -123,6 +232,15 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 backend=c.llm_gateway.provider,
                 details=llm_msg,
             ),
+            "local_auth": ComponentHealth(
+                status="ok",
+                backend="local_dev_sessions",
+                details=(
+                    "Local-dev session auth required (NOT production auth)"
+                    if c.settings.local_auth_required
+                    else "Optional local-dev session auth"
+                ),
+            ),
             "langsmith": ComponentHealth(
                 status="ok" if c.langsmith_enabled else "disabled",
                 backend="langsmith",
@@ -138,14 +256,24 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             components=components,
         )
 
+    # ------------------------------------------------------------------
+    # Chat endpoints (authoritatively bound to verified session identity)
+    # ------------------------------------------------------------------
     @app.post("/api/v1/chat", response_model=ChatResponse, tags=["chat"])
     async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
         c = _container(request)
-        return await asyncio.to_thread(c.orchestrator.run, payload)
+        t_id, u_id = _require_verified_session(request, payload.tenant_id, payload.user_id)
+        bound_payload = payload.model_copy(update={"tenant_id": t_id, "user_id": u_id})
+        return await asyncio.to_thread(c.orchestrator.run, bound_payload)
 
     @app.post("/api/v1/chat/stream", tags=["chat"])
     async def chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
         c = _container(request)
+        t_id, u_id = _require_verified_session(request, payload.tenant_id, payload.user_id)
+        if payload.conversation_id:
+            conv_id = validate_identifier(payload.conversation_id, "conversation_id")
+            c.conversation_repo.verify_conversation_access(t_id, u_id, conv_id)
+        bound_payload = payload.model_copy(update={"tenant_id": t_id, "user_id": u_id})
 
         async def event_generator() -> AsyncIterator[str]:
             loop = asyncio.get_running_loop()
@@ -153,9 +281,11 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
 
             def _producer() -> None:
                 try:
-                    for event_name, data in c.orchestrator.run_stream(payload):
+                    for event_name, data in c.orchestrator.run_stream(bound_payload):
                         loop.call_soon_threadsafe(queue.put_nowait, (event_name, data))
                 except ValueError as exc:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
+                except ConversationAccessError as exc:
                     loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
                 except Exception:
                     loop.call_soon_threadsafe(
@@ -185,15 +315,17 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # ------------------------------------------------------------------
+    # Conversations (strictly bound to verified session user & tenant)
+    # ------------------------------------------------------------------
     @app.get("/api/v1/conversations", response_model=list[ConversationListItem], tags=["conversations"])
     async def list_conversations(
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
-        user_id: str = Query(default="alice-ops"),
+        tenant_id: str | None = Query(default=None),
+        user_id: str | None = Query(default=None),
     ) -> list[ConversationListItem]:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
-        u_id = validate_identifier(user_id, "user_id")
+        t_id, u_id = _require_verified_session(request, tenant_id, user_id)
         items = c.conversation_repo.list_conversations(tenant_id=t_id, user_id=u_id)
         return [ConversationListItem(**i) for i in items]
 
@@ -205,12 +337,11 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     async def get_conversation(
         conversation_id: str,
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
-        user_id: str = Query(default="alice-ops"),
+        tenant_id: str | None = Query(default=None),
+        user_id: str | None = Query(default=None),
     ) -> ConversationDetail:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
-        u_id = validate_identifier(user_id, "user_id")
+        t_id, u_id = _require_verified_session(request, tenant_id, user_id)
         conv_id = validate_identifier(conversation_id, "conversation_id")
         detail = c.conversation_repo.get_conversation_detail(
             tenant_id=t_id, user_id=u_id, conversation_id=conv_id
@@ -222,13 +353,16 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             )
         return ConversationDetail(**detail)
 
+    # ------------------------------------------------------------------
+    # Shipments & cache invalidation (scoped to verified session tenant)
+    # ------------------------------------------------------------------
     @app.get("/api/v1/shipments", tags=["shipments"])
     async def list_shipments(
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
+        tenant_id: str | None = Query(default=None),
     ) -> dict:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
+        t_id, _ = _require_verified_session(request, tenant_id, None)
         shipments = c.shipment_repo.list_for_tenant(tenant_id=t_id)
         return {
             "tenant_id": t_id,
@@ -245,10 +379,10 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     async def invalidate_shipment_cache(
         shipment_id: str,
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
+        tenant_id: str | None = Query(default=None),
     ) -> ShipmentInvalidateResponse:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
+        t_id, _ = _require_verified_session(request, tenant_id, None)
         s_id = validate_identifier(shipment_id, "shipment_id")
         removed = c.semantic_cache.invalidate_by_shipment(tenant_id=t_id, shipment_id=s_id)
         return ShipmentInvalidateResponse(
@@ -261,23 +395,26 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             ),
         )
 
+    # ------------------------------------------------------------------
+    # Human-in-the-Loop (HITL) review endpoints
+    # ------------------------------------------------------------------
     @app.get("/api/v1/reviews", response_model=list[HitlReviewItem], tags=["hitl"])
     async def list_reviews(
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
+        tenant_id: str | None = Query(default=None),
     ) -> list[HitlReviewItem]:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
+        t_id, _ = _require_verified_session(request, tenant_id, None)
         return c.hitl_queue.list_reviews(tenant_id=t_id)
 
     @app.get("/api/v1/reviews/simulated-emails", tags=["hitl"])
     async def list_simulated_review_emails(
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
+        tenant_id: str | None = Query(default=None),
     ) -> dict:
         """Local dev helper returning simulated reviewer emails when EMAIL_PROVIDER=simulated."""
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
+        t_id, _ = _require_verified_session(request, tenant_id, None)
         if c.settings.email_provider != "simulated":
             return {"email_provider": c.settings.email_provider, "emails": []}
         all_emails = c.hitl_queue.notifier.list_simulated_emails(limit=25)
@@ -292,10 +429,10 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     async def get_review_status(
         review_id: str,
         request: Request,
-        tenant_id: str = Query(default="tenant-acme"),
+        tenant_id: str | None = Query(default=None),
     ) -> HitlReviewStatusPublic:
         c = _container(request)
-        t_id = validate_identifier(tenant_id, "tenant_id")
+        t_id, _ = _require_verified_session(request, tenant_id, None)
         r_id = validate_identifier(review_id, "review_id")
         pub = c.hitl_queue.get_public_status(tenant_id=t_id, review_id=r_id)
         if not pub:
@@ -313,6 +450,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         tenant_id: str = Query(default="tenant-acme"),
         token: str = Query(default=""),
     ) -> HitlReviewItem:
+        """Token-protected reviewer inspection (accessible via one-time email link token)."""
         c = _container(request)
         t_id = validate_identifier(tenant_id, "tenant_id")
         r_id = validate_identifier(review_id, "review_id")
@@ -334,6 +472,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         request: Request,
         tenant_id: str = Query(default="tenant-acme"),
     ) -> HitlReviewItem:
+        """Token-protected approve/reject endpoint (requires per-review cryptographic token)."""
         c = _container(request)
         t_id = validate_identifier(tenant_id, "tenant_id")
         r_id = validate_identifier(review_id, "review_id")

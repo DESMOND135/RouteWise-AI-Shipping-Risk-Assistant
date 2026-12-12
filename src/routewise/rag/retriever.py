@@ -5,8 +5,9 @@ Question-answering flow (separate from ingestion):
           -> return grounded passages + structured citations [document_name, p. X].
 
 Reranking design:
-- Default lightweight baseline: lexical term-coverage + exact regulatory code boost
-  (e.g., UN3480, UN1993, HS codes, ISF, ICS2, ECCN) so exact maritime compliance
+- Default lightweight baseline: lexical term-coverage + exact dairy cold-chain code boost
+  (e.g., HS 0401/0403/0405/0406 codes, HOLD_VET_CERT_MISSING, TEMP_EXCURSION_WARNING,
+  REEFER_COMPRESSOR_FAULT, CRITICAL_TEMP_BREACH, PTI, UHT) so exact maritime dairy
   identifiers surface cleanly on CPU with zero downloads.
 - Optional Cross-Encoder reranking: set `RAG_ENABLE_CROSS_ENCODER_RERANK=true` and
   install `sentence-transformers` to rerank candidates with a local cross-encoder.
@@ -25,8 +26,12 @@ from routewise.schemas import Citation
 
 logger = get_logger("routewise.rag.retriever")
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
-_CODE_RE = re.compile(r"\b(?:un\d{4}|hs\s*\d{4}(?:\.\d{2})*|isf|ics2|imdg|eccn|euc|dgd|gdp)\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
+_CODE_RE = re.compile(
+    r"\b(?:hs\s*\d{4}(?:\.\d{2})*|hold_[a-z_]+|temp_excursion_warning|"
+    r"reefer_compressor_fault|critical_temp_breach|pti|uht|csv)\b",
+    re.IGNORECASE,
+)
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "for", "to", "of", "in", "on", "at", "is", "are",
     "what", "which", "how", "when", "does", "do", "need", "needed", "required", "with",

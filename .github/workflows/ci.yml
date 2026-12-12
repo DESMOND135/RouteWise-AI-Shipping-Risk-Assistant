@@ -1,4 +1,4 @@
-name: RouteWise AI CI
+name: RouteWise AI CI/CD Pipeline
 
 on:
   push:
@@ -7,17 +7,22 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  offline-ci:
-    name: Offline Tests, Eval & Terraform Validate (No Paid APIs)
+  quality-tests-eval:
+    name: 1. Code Quality, Tests & Offline Evaluation (No Secrets)
     runs-on: ubuntu-latest
     env:
+      APP_ENV: local
       STORAGE_BACKEND: sqlite
       VECTOR_STORE_BACKEND: local
       CACHE_BACKEND: memory
       LLM_PROVIDER: demo
       WEATHER_PROVIDER: mock
       WEB_SEARCH_PROVIDER: mock
+      EMAIL_PROVIDER: simulated
       LANGSMITH_TRACING: "false"
 
     steps:
@@ -35,16 +40,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Lint with Ruff
+      - name: Run code-quality checks (Ruff)
         run: ruff check src tests eval scripts main.py app.py
 
-      - name: Generate sample compliance PDFs
+      - name: Generate fictional dairy compliance PDFs
         run: python scripts/generate_sample_docs.py
 
-      - name: Run unit and integration test suite
+      - name: Run unit and integration tests (Pytest)
         run: pytest -v
 
-      - name: Run offline deterministic evaluation suite
+      - name: Run offline deterministic evaluation
         run: python -m eval.run_eval --fail-under-tool-acc 0.80 --fail-under-safety 1.0
 
       - name: Upload offline evaluation report artifact
@@ -54,73 +59,84 @@ jobs:
           path: eval/results/offline_eval_latest.json
           retention-days: 30
 
+  docker-build:
+    name: 2. Docker Image Build & Container Smoke Test
+    runs-on: ubuntu-latest
+    needs: quality-tests-eval
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build FastAPI backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: backend
+          push: false
+          load: true
+          tags: routewise-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build Streamlit frontend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: frontend
+          push: false
+          load: true
+          tags: routewise-frontend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify backend container starts and passes /health check
+        run: |
+          docker run -d --name routewise-ci-backend -p 8000:8000 \
+            -e APP_ENV=local \
+            -e LLM_PROVIDER=demo \
+            -e WEATHER_PROVIDER=mock \
+            -e WEB_SEARCH_PROVIDER=mock \
+            -e LANGSMITH_TRACING=false \
+            routewise-backend:ci
+          trap "docker logs routewise-ci-backend || true; docker rm -f routewise-ci-backend || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/health | grep -q '"status":"ok"'; then
+              echo "Backend Docker container /health check PASSED!"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Backend Docker container failed /health check."
+          exit 1
+
+  terraform-validate:
+    name: 3. Terraform IaC Validation (No AWS Credentials / No Deployment)
+    runs-on: ubuntu-latest
+    needs: quality-tests-eval
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.9.8"
 
-      - name: Validate Terraform IaC (no AWS credentials / no deployment)
+      - name: Terraform format check
         working-directory: infra/terraform
-        run: |
-          terraform fmt -check -recursive
-          terraform init -backend=false
-          terraform validate
+        run: terraform fmt -check -recursive
 
-  ragas-eval:
-    name: RAGAS LLM-as-a-Judge Evaluation (Requires GROQ_API_KEY Secret)
-    runs-on: ubuntu-latest
-    needs: offline-ci
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    env:
-      STORAGE_BACKEND: sqlite
-      VECTOR_STORE_BACKEND: local
-      CACHE_BACKEND: memory
-      EMBEDDING_PROVIDER: hashing
-      LLM_PROVIDER: groq
-      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      GROQ_MODEL: ${{ vars.GROQ_MODEL || 'openai/gpt-oss-120b' }}
-      WEATHER_PROVIDER: mock
-      WEB_SEARCH_PROVIDER: mock
-      LANGSMITH_TRACING: "false"
+      - name: Terraform init (backend disabled — no AWS credentials)
+        working-directory: infra/terraform
+        run: terraform init -backend=false
 
-    steps:
-      - name: Check whether GROQ_API_KEY secret is configured
-        id: check_secret
-        run: |
-          if [ -n "$GROQ_API_KEY" ]; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            echo "GROQ_API_KEY secret is present. Running real RAGAS evaluation."
-          else
-            echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "GROQ_API_KEY secret is not configured in GitHub Actions Secrets; skipping live RAGAS run."
-            echo "To enable CI RAGAS runs, add GROQ_API_KEY under Settings -> Secrets and variables -> Actions."
-          fi
-
-      - name: Check out repository
-        if: steps.check_secret.outputs.has_key == 'true'
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        if: steps.check_secret.outputs.has_key == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Install dependencies
-        if: steps.check_secret.outputs.has_key == 'true'
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run real RAGAS evaluation against Groq
-        if: steps.check_secret.outputs.has_key == 'true'
-        run: python -m eval.run_ragas --delay-seconds 3.0
-
-      - name: Upload RAGAS evaluation report artifact
-        if: steps.check_secret.outputs.has_key == 'true' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: routewise-ragas-eval-report
-          path: eval/results/ragas_eval_latest.json
-          retention-days: 30
+      - name: Terraform validate
+        working-directory: infra/terraform
+        run: terraform validate

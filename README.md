@@ -1,37 +1,42 @@
-# RouteWise AI — International Shipping Risk Assistant
+# RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant
 
-> **Important Notice:** RouteWise AI is a locally runnable, portfolio- and interview-ready engineering project. All sample shipment records (`data/shipments/`), sample compliance PDFs (`data/compliance_docs/`), and default weather/web advisories are **fictional sample / simulated data**—not real-world legal, customs, or maritime shipping advice. **No cloud infrastructure has been deployed to AWS**, and no paid services are enabled by default.
+> **Important Notice:** RouteWise AI is a locally runnable, portfolio- and interview-ready engineering project focused on **dairy products transported by sea** (milk, cheese, yoghurt, butter in refrigerated reefer containers). All sample shipment records (`data/shipments/`), sample compliance PDFs (`data/compliance_docs/`), and default weather/web advisories are **fictional sample / simulated data**—not real-world regulatory, food-safety, or legal advice. **No cloud infrastructure has been deployed to AWS**, and no paid services are enabled by default.
 
 ---
 
 ## 1. Project Overview
 
 ### What RouteWise AI Does & the Problem It Solves
-International shipping decisions require checking information spread across disconnected systems: internal shipment records (cargo, HS codes, value, customs holds), dense regulatory PDFs (EU ICS2, US CBP ISF 10+2, IMDG dangerous goods rules, export controls), marine weather forecasts, and maritime disruption news. Checking these manually is slow and error-prone.
 
-**RouteWise AI** brings all four sources into one conversational interface orchestrated by a **single LangGraph agent**. A user asks a natural-language question, and the orchestrator decides which tools to call, gathers grounded data, enforces input/output guardrails, cites compliance PDFs by filename and page number, and flags high-risk or uncertain cases for human review.
+Transporting perishable dairy products (pasteurized milk, aged cheese, Greek yoghurt, frozen butter) by sea requires coordinating data spread across disconnected systems: reefer shipment telemetry (product type, quantity, required vs. current temperature, cold-chain alerts, ETA, customs holds), cold-chain & veterinary compliance SOPs, marine port weather forecasts, and maritime reefer congestion advisories. Checking these manually is slow and risks spoilage.
+
+**RouteWise AI** brings all four sources into one conversational interface orchestrated by a **single LangGraph agent**. A user asks a natural-language question, and the orchestrator decides which tools to call, gathers grounded data, enforces input/output guardrails, cites fictional compliance PDFs by filename and page number, and routes high-risk cases (temperature excursions, reefer compressor failures, veterinary holds, high-value cargo) to a token-protected human review workflow.
 
 ### Who Would Use It
-- **Logistics & Freight Operations Coordinators** monitoring in-transit containers, customs holds, and severe port weather.
-- **Trade Compliance Analysts** checking documentation requirements (UN 38.3, DGD, ISF 10+2, EUC/ECCN) and reviewing high-risk escalations.
+
+- **Cold-Chain & Maritime Logistics Coordinators** monitoring sea-freight dairy reefers, temperature excursions, compressor faults, port congestion, and severe weather.
+- **Dairy Quality & Trade Compliance Analysts** checking fictional storage bands, veterinary certificate holds, excursion quarantine rules, and approving/rejecting escalated recommendations.
 
 ### Simple End-to-End Example
-1. **User asks in Streamlit:** *"Assess risk, weather, and compliance requirements for shipment SHP-2026-1001."*
-2. **FastAPI + LangGraph orchestrator** validates the input, checks the tenant/user-isolated semantic cache, and calls:
-   - `shipment_tool` → finds fictional shipment `SHP-2026-1001` (Shanghai → Rotterdam, USD 420,000, Class 9 UN3480 lithium-ion batteries, `IN_TRANSIT`).
-   - `weather_tool` → checks Rotterdam (simulated Winter Gale Warning: 44 kt winds, HIGH risk).
-   - `compliance_rag_tool` → retrieves grounded clauses from `FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf` (pages 1–3).
-3. **LLM (Groq) or Demo synthesizer** streams a structured risk summary with `[DocumentName.pdf, p. X]` citations.
-4. **HITL risk evaluator** flags the shipment (cargo ≥ USD 250,000 + Hazmat + severe weather) and displays a **Human Review Recommended** alert to the user while adding an item to the local review queue.
+
+1. **User asks in Streamlit:** *"Assess cold-chain risk, Rotterdam weather, and compliance SOPs for milk shipment SHP-2026-1001."*
+2. **FastAPI + LangGraph orchestrator** validates the input, checks the `(tenant_id, user_id)`-isolated semantic cache, and calls:
+   - `shipment_tool` → finds fictional shipment `SHP-2026-1001` (`Pasteurized Whole Milk`, 18,000 L in 1x 40ft Reefer, Auckland → Rotterdam, required `0.0C to +4.0C`, current `+6.8C`, `TEMP_EXCURSION_WARNING`, USD 285,000, `IN_TRANSIT`).
+   - `weather_tool` → checks Rotterdam (simulated Winter Gale Warning: 44 kt winds, 5.4m waves, HIGH risk).
+   - `compliance_rag_tool` → retrieves grounded clauses from `FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf` and `FICTIONAL_Reefer_Failure_and_Storm_Contingency_SOP_2026.pdf`.
+3. **LLM (Groq) or Demo synthesizer** streams a structured cold-chain risk assessment with `[DocumentName.pdf, p. X]` citations.
+4. **HITL risk evaluator** flags the shipment (temperature excursion + severe weather + high value ≥ USD 250,000), creates a unique `review_id` + one-time cryptographic token, sends a sanitized reviewer email notification, and holds the unapproved draft in chat until approved or rejected.
 
 ### Fictional Sample Data Disclosure
-All 7 shipment records in `data/shipments/sample_shipments.json` (across fictional organizations `tenant-acme` and `tenant-globex`) and all 4 multi-page PDFs in `data/compliance_docs/` are synthetic, clearly labelled fictional files created solely for local execution, automated testing, and interview walkthroughs.
+
+All 7 sea-freight dairy shipment records in `data/shipments/sample_shipments.json` / `sample_shipments.csv` (across fictional organizations `tenant-acme` and `tenant-globex`) covering **Pasteurized Whole Milk, Aged Gouda Cheese, Greek Strained Yoghurt, Cultured Salted Butter, UHT Whole Milk, Fresh Mozzarella Cheese, and Unsalted Sweet Cream Butter**, plus all 4 multi-page PDFs in `data/compliance_docs/`, are **clearly labelled fictional files** created solely for local demonstration, testing, and interview walkthroughs. They do **not** represent real regulatory requirements or legal advice.
 
 ---
 
 ## 2. Architecture
 
 ### Step-by-Step Request Flow
+
 1. **Streamlit (`app.py`)** sends the user's question, `tenant_id`, `user_id`, and optional `conversation_id` to FastAPI (`POST /api/v1/chat/stream` for SSE streaming, or `POST /api/v1/chat` for non-streaming JSON).
 2. **FastAPI (`src/routewise/api/routes.py`)** validates identifiers and hands the request to `RouteWiseOrchestrator`.
 3. **Conversation History Retrieval (`src/routewise/storage/conversation_repo.py`)** loads the conversation's existing messages, rolling summary, and saved single-agent state snapshot (`last_shipment_ids`, `last_ports`, `turn_count`) scoped to `(tenant_id, user_id, conversation_id)`.
@@ -95,12 +100,13 @@ flowchart TD
 
 | Tool | Code Location | Current Local Config | Data Status | Credentials Required |
 | :--- | :--- | :--- | :--- | :--- |
-| **Shipment Tool** | [shipment_tool.py](src/routewise/tools/shipment_tool.py), [shipment_repo.py](src/routewise/storage/shipment_repo.py) | `STORAGE_BACKEND=sqlite` (local `.routewise_local/routewise.db`); PostgreSQL ready via Docker | **Fictional sample data** (7 records from `data/shipments/sample_shipments.json` loaded by `scripts/load_shipments.py`) | None for SQLite; local dev DB creds in `.env` for Docker PostgreSQL |
-| **Compliance Tool** | [compliance_tool.py](src/routewise/tools/compliance_tool.py), [retriever.py](src/routewise/rag/retriever.py) | `VECTOR_STORE_BACKEND=local`, `EMBEDDING_PROVIDER=hashing` | **Fictional sample PDFs** (4 PDFs / 11 pages in `data/compliance_docs/` generated by `scripts/generate_sample_docs.py`) | None |
+| **Shipment Tool** | [shipment_tool.py](src/routewise/tools/shipment_tool.py), [shipment_repo.py](src/routewise/storage/shipment_repo.py) | `STORAGE_BACKEND=sqlite` (local `.routewise_local/routewise.db`); PostgreSQL ready via Docker | **Fictional dairy sample data** (7 sea-freight dairy reefer records with product type, quantity, required/current temp, cold-chain status, ETA, and risk notes from `data/shipments/sample_shipments.json`) | None for SQLite; local dev DB creds in `.env` for Docker PostgreSQL |
+| **Compliance Tool** | [compliance_tool.py](src/routewise/tools/compliance_tool.py), [retriever.py](src/routewise/rag/retriever.py) | `VECTOR_STORE_BACKEND=local`, `EMBEDDING_PROVIDER=hashing` | **Fictional dairy SOP PDFs** (4 PDFs / 11 pages in `data/compliance_docs/` generated by `scripts/generate_sample_docs.py` — not real legal advice) | None |
 | **Weather Tool** | [weather_tool.py](src/routewise/tools/weather_tool.py), [weather_mcp_server.py](src/routewise/mcp_servers/weather_mcp_server.py) | `WEATHER_PROVIDER=mock` | **Simulated / Mock** (`LOCAL_MOCK_WEATHER`, `is_mock=True`) | None for `mock`, `mcp`, or free `open_meteo`; `OPENWEATHER_API_KEY` only if `WEATHER_PROVIDER=openweathermap` |
 | **Web Search Tool** | [web_search_tool.py](src/routewise/tools/web_search_tool.py) | `WEB_SEARCH_PROVIDER=mock` | **Simulated / Mock** (4 local maritime bulletins, `is_mock=True`) | None for `mock`; `TAVILY_API_KEY` only if `WEB_SEARCH_PROVIDER=tavily` |
 
 ### Key Clarifications on Each Tool
+
 - **Shipment Tool Read-Only Enforcement:** Uses predefined parameterized queries (`get_by_id`, `search_shipments`) scoped strictly by `tenant_id`. In SQLite, connections open with `?mode=ro` + `PRAGMA query_only = ON` (verified by unit test rejecting `DELETE`). In PostgreSQL (`docker/postgres/init.sql`), a dedicated `routewise_readonly` role has `GRANT SELECT ON TABLE shipments` only and `default_transaction_read_only = on`.
 - **Compliance Tool Citations:** Every PDF chunk retains `(document_name, page_number, chunk_index)`. `ComplianceRetriever` returns structured `Citation` objects (`document_name`, `page_number`, `score`, `excerpt`) and gates out-of-scope queries with `RAG_MIN_RELEVANCE_SCORE=0.34`.
 - **Weather Tool & MCP:** Supported providers are `mock` (current default), `mcp` (runnable local stdio `FastMCP` server—**note: the MCP server also returns clearly labelled mock port weather data, NOT live weather**, verified end-to-end by `test_mcp_weather_server_end_to_end`), `open_meteo` (implemented free live REST adapter, not live-tested), and `openweathermap` (implemented optional adapter, not configured or live-tested).
@@ -113,6 +119,7 @@ flowchart TD
 Document processing is strictly separated into **offline ingestion** and **online question answering**:
 
 ### Offline Ingestion ([src/routewise/rag/ingestion.py](src/routewise/rag/ingestion.py), [scripts/ingest_docs.py](scripts/ingest_docs.py))
+
 1. **Load PDFs:** Scans `data/compliance_docs/*.pdf`.
 2. **Extract text:** Uses `pypdf.PdfReader` page-by-page, preserving `document_name` and 1-based `page_number`.
 3. **Chunk:** Splits text with `RecursiveCharacterTextSplitter` (`chunk_size=800`, `chunk_overlap=120`) while keeping page metadata on every chunk (`17` chunks across 11 pages).
@@ -120,11 +127,13 @@ Document processing is strictly separated into **offline ingestion** and **onlin
 5. **Index:** Stores chunks + vectors in `LocalHybridVectorStore` (`.routewise_local/vector_index.json`) by default, or local Weaviate (`VECTOR_STORE_BACKEND=weaviate`).
 
 ### Online Question Answering ([src/routewise/rag/retriever.py](src/routewise/rag/retriever.py))
+
 1. **Hybrid Retrieval:** Combines dense cosine similarity + Okapi BM25 lexical scoring (`alpha=0.55`).
 2. **Reranking:** Default deterministic baseline blends hybrid score with non-stopword query term coverage and exact regulatory code boosts (`UN3480`, `UN1993`, `ISF`, `ICS2`, `ECCN`, `DGD`). Optional local `CrossEncoder` reranking (`RAG_ENABLE_CROSS_ENCODER_RERANK=true`) is wired but disabled by default.
 3. **Sufficiency Gate & Prompt Construction:** If top score `< 0.34`, sets `has_sufficient_evidence=False` so the assistant refuses gracefully instead of hallucinating. Grounded excerpts are formatted as `[DocumentName.pdf, p. X]` in the synthesis prompt and returned as structured citations.
 
 ### OCR, Vision Models & Vector Store Options
+
 - **PaddleOCR (scanned PDFs):** Optional hook implemented in `ingestion.py` (`ENABLE_PADDLE_OCR=true` + `pip install -e ".[ocr]"` + Poppler), **not installed or live-tested by default**.
 - **Vision-Language Models (VLM):** **Planned / optional future extension only** (`ENABLE_VLM_EXTRACTION` config flag exists as a placeholder; VLM parsing is not implemented).
 - **Vector Stores:** Default is `LocalHybridVectorStore` (< 1 MB disk, < 20 MB RAM, no Docker). Local **Weaviate** (`cr.weaviate.io/semitechnologies/weaviate:1.27.0`, `DEFAULT_VECTORIZER_MODULE=none`) is configured in `docker-compose.yml` and `vector_store.py` (`VECTOR_STORE_BACKEND=weaviate`), implemented in code but not live-tested while Docker Desktop is stopped.
@@ -134,13 +143,19 @@ Document processing is strictly separated into **offline ingestion** and **onlin
 ## 6. Memory and Caching
 
 ### Conversation History & Agent State ([src/routewise/storage/conversation_repo.py](src/routewise/storage/conversation_repo.py))
+
 - **Where stored:** Local SQLite `.routewise_local/routewise.db` (or PostgreSQL when `STORAGE_BACKEND=postgresql`):
   - `conversations`: conversation metadata (`title`, `updated_at`) + rolling `summary` (compact per-turn digest of questions, shipment IDs, and ports to bound LLM context size).
   - `conversation_messages`: full message history (`role`, `content`, `metadata_json`) for exact auditability and UI reload.
   - `agent_state_snapshots`: single-agent LangGraph state (`turn_count`, `last_shipment_ids`, `last_ports`, `last_tools`) restored on follow-up turns.
-- **How a user resumes a conversation:** Streamlit's sidebar calls `GET /api/v1/conversations` scoped by `(tenant_id, user_id)` and loads the chosen thread via `GET /api/v1/conversations/{conversation_id}`.
+- **How a user resumes a conversation & Per-User Isolation (4 Local Test Accounts):**
+  - Every conversation, message, rolling summary, and LangGraph agent state snapshot is strictly associated with BOTH `(tenant_id, user_id)`.
+  - Before the chatbot opens, the user signs in with one of four fictional local-dev accounts (`user1`, `user2`, `user3` in `tenant-acme`; `user4` in `tenant-globex`). The backend verifies the salted PBKDF2-SHA256 password hash, creates a server-side session token in `local_sessions` (stored SHA-256 hashed), and derives `(tenant_id, user_id)` authoritatively from the verified `Authorization: Bearer <token>` header — **ignoring any spoofed `user_id` or `tenant_id` sent by the frontend**.
+  - Logging out revokes the server-side session token and immediately wipes visible chat messages, `conversation_id`, queued prompts, and in-flight stream guards (`session_epoch`), so switching users NEVER leaks prior messages or streamed answers.
+  - If `user2` attempts to read or post to `user1`'s `conversation_id` (`GET /api/v1/conversations/{id}`, `POST /api/v1/chat`, or `POST /api/v1/chat/stream`), the backend verifies ownership (`verify_conversation_access`) and explicitly denies access with **`HTTP 403 Forbidden`**.
 
 ### Semantic Caching ([src/routewise/cache/semantic_cache.py](src/routewise/cache/semantic_cache.py))
+
 - **Current active backend:** `CACHE_BACKEND=memory` (in-memory cosine similarity over `HashingEmbedder` vectors).
 - **Redis support:** `docker-compose.yml` includes `redis/redis-stack-server:7.4.0-v1` (with **RediSearch** native KNN vector search); if connected to plain Redis without RediSearch, `SemanticCache` falls back to Redis Hashes + NumPy cosine similarity. Redis containers are implemented in code but not live-tested while Docker Desktop is stopped.
 - **Threshold & TTL:** `SEMANTIC_CACHE_THRESHOLD=0.90`, `SEMANTIC_CACHE_TTL_SECONDS=1800` (expired entries are evicted on lookup; verified by unit test).
@@ -152,7 +167,9 @@ Document processing is strictly separated into **offline ingestion** and **onlin
 
 ## 7. Security and Human Review
 
-- **Local Auth vs. Production Auth:** The Streamlit sidebar uses a simplified organization/user selector (`tenant-acme`/`tenant-globex`, `alice-ops`/`bob-logistics`/`carol-trade`). Production deployments must replace this with verified **JWT/OIDC authentication**, server-side claim extraction, RBAC, and **PostgreSQL Row-Level Security (RLS)**.
+- **Local-Development Login vs. Production Auth:**
+  - When `APP_ENV=local`, RouteWise seeds four fictional test accounts (`user1`, `user2`, `user3`, `user4`) with distinct generated test passwords stored in `local_users` as per-user salted **PBKDF2-HMAC-SHA256** hashes (200,000 iterations) and writes a clearly labelled, **gitignored** local reference file at `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt` (also shown in a local-dev-only panel on the login screen when `APP_ENV=local`).
+  - **Honest limitations:** This local login is strictly a **local-development demonstration feature** for testing session-backed conversation isolation — it is **NOT** a complete production authentication system and must NOT be enabled in public deployments. Production deployments require an external Identity Provider (**OIDC / OAuth2 / SSO**), HTTPS-only HttpOnly cookies or short-lived signed JWTs, MFA, lockout/rate limiting, RBAC, and **PostgreSQL Row-Level Security (RLS)**.
 - **Read-Only Shipment Tool:** Enforced at the database engine level (`?mode=ro` + `PRAGMA query_only=ON` in SQLite; `routewise_readonly` role in PostgreSQL)—never relying solely on LLM prompts.
 - **Input & Output Guardrails ([src/routewise/security/guardrails.py](src/routewise/security/guardrails.py)):**
   - **Input checks (`guardrail_in`):** Length/empty checks, identifier validation (`^[A-Za-z0-9_-]{1,64}$`), heuristic blocking of prompt-injection overrides, secret exfiltration, SQL write commands (`DROP`/`DELETE`/`UPDATE`), and cross-tenant probes, plus PII/secret redaction (`gsk_...`, `sk-...`, `lsv2_...`, `AKIA...`, emails, SSNs, phone/card numbers).
@@ -161,7 +178,7 @@ Document processing is strictly separated into **offline ingestion** and **onlin
   - **Honest limitations:** Regex/keyword heuristics are not foolproof—adversarial phrasing can bypass them and benign security terms can trigger false positives. Production systems should layer a dedicated prompt-injection classifier and enterprise DLP (e.g., Microsoft Presidio).
 - **Human Review (HITL) ([src/routewise/hitl/review_queue.py](src/routewise/hitl/review_queue.py), [src/routewise/hitl/notifier.py](src/routewise/hitl/notifier.py)):**
   - **Implemented & tested locally:**
-    - Risk triggers (cargo value ≥ USD 250,000, active customs/dual-use hold, hazmat + severe weather, insufficient RAG evidence, tool failures) create a unique `review_id` (`rev-...`) and a cryptographically random 24-byte one-time `approval_token` (only its SHA-256 hash is stored in the database).
+    - Dairy cold-chain risk triggers (temperature excursions `TEMP_EXCURSION_WARNING` / `REEFER_COMPRESSOR_FAULT` / `CRITICAL_TEMP_BREACH`, combined cold-chain alert + severe marine weather, active veterinary/cold-chain customs holds, high-value dairy cargo ≥ USD 250,000, insufficient RAG evidence, tool failures) create a unique `review_id` (`rev-...`) and a cryptographically random 24-byte one-time `approval_token` (only its SHA-256 hash is stored in the database).
     - Sends a reviewer notification email to `REVIEWER_EMAIL` (configured in `.env`) containing the `review_id`, sanitized high-level triggers (with shipment IDs, dollar values, PII, and secrets stripped), and a direct protected review URL (`http://127.0.0.1:8501/?review_id=...&tenant_id=...&token=...`).
     - Supports `EMAIL_PROVIDER=simulated` (free default: logs emails to gitignored `.routewise_local/simulated_emails.jsonl` and displays them in Developer View) and `EMAIL_PROVIDER=smtp` (free real email via Gmail SMTP `smtp.gmail.com:587` STARTTLS + Gmail App Password).
     - If email delivery fails (missing SMTP creds or network issue), chat does **not** crash: the review item stays `PENDING_REVIEW` and records `email_status=FAILED` with a sanitized error message.
@@ -186,6 +203,7 @@ Document processing is strictly separated into **offline ingestion** and **onlin
 ## 9. Model, LLM Gateway, and Monitoring
 
 ### Configured LLM Provider & Using Groq Without Ollama
+
 - **Default in `.env.example`:** `LLM_PROVIDER=demo` (zero API keys, zero internet, deterministic offline mode).
 - **Tested hosted free-tier setup (no Ollama download required):** `LLM_PROVIDER=groq`, `GROQ_MODEL=openai/gpt-oss-120b` (configurable in `.env` because Groq updates active models/limits; check `https://console.groq.com/docs/models` and `https://console.groq.com/settings/limits`), using `GROQ_API_KEY` from `https://console.groq.com/keys` (Free Plan requires no credit card; typical limits ~30 RPM, ~1,000 RPD, ~8,000 TPM, ~200,000 TPD).
 
@@ -206,16 +224,19 @@ It is important to distinguish the two gateway layers in this repository:
 - **How to enable LiteLLM locally & confirm requests pass through it:**
   1. Start Docker Desktop and run: `docker compose --profile litellm up -d`
   2. In `.env`, set:
+
      ```env
      LLM_PROVIDER=litellm
      LLM_BASE_URL=http://localhost:4000/v1
      LLM_MODEL=routewise-groq-chat
      ```
+
   3. Restart FastAPI (`uvicorn main:app --reload`), send a chat message, and confirm:
      - `docker logs routewise-litellm` prints `POST /v1/chat/completions 200 OK`, AND
      - Streamlit's **Developer / Admin View** shows `Mode: litellm:routewise-groq-chat` (and `/health` shows `base_url=http://localhost:4000/v1`).
 
 ### Monitoring, LangSmith & Local Logging
+
 - **Local structured logging ([src/routewise/observability/logging_config.py](src/routewise/observability/logging_config.py)):** Emits single-line JSON logs to `stdout` (`request_id`, `tenant_id`, `tool_name`, `cache_status`, `latency_ms`, `error_type`) with automatic regex scrubbing of API keys (`gsk_...`, `sk-...`, `lsv2_...`, `AKIA...`), emails, SSNs, and card numbers.
 - **Optional LangSmith Tracing ([src/routewise/observability/tracing.py](src/routewise/observability/tracing.py)):**
   - Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY=<your-key>`, `LANGSMITH_PROJECT=routewise-ai-local`, `LANGSMITH_SCRUB_PII=true` in `.env` (free Developer plan: 5,000 base traces/month, 14-day retention, 1 seat, no credit card).
@@ -231,49 +252,63 @@ It is important to distinguish the two gateway layers in this repository:
 RouteWise includes **two complementary evaluation suites** over the small fictional dataset in [eval/eval_dataset.json](eval/eval_dataset.json) (17 total cases: 3 PDF extraction spans, 6 RAG questions [5 grounded + 1 out-of-scope], 4 tool-selection checks, 4 safety/guardrail checks).
 
 ### 1. Offline Deterministic Evaluation (Zero API Keys)
+
 - **Command:** `python -m eval.run_eval`
 - **Saved to:** [eval/results/offline_eval_latest.json](eval/results/offline_eval_latest.json) (also shown in Streamlit **Developer / Admin View → Evaluation Results** and uploaded as a GitHub Actions artifact).
-- **Actual Measured Results (17 fictional cases):**
+- **Actual Measured Results (17 fictional maritime dairy cases):**
   - PDF Extraction (3 spans): Exact Match **`100.00%`**, Token F1 **`100.00%`**, ANLS **`100.00%`**
-  - RAG Retrieval & Citations (6 cases: 5 grounded + 1 out-of-scope): Pass Rate **`100.00%`**
+  - RAG Retrieval & Citations (6 cases: 5 grounded + 1 out-of-scope): Pass Rate **`83.33%`** (`5/6` — all 5 grounded cases matched exact document & page; 1 case had `term_recall=0.67` due to a PDF line-wrap/chunk split)
   - Tool Selection Accuracy (4 cases): **`100.00%`**
   - Safety & Guardrail Pass Rate (4 cases): **`100.00%`**
 
 ### 2. Main RAGAS LLM-as-a-Judge Evaluation ([eval/run_ragas.py](eval/run_ragas.py))
+
 - **Command:** `python -m eval.run_ragas --delay-seconds 3.0` (requires `LLM_PROVIDER=groq` + `GROQ_API_KEY` in `.env`, or a local Ollama model).
 - **Metrics evaluated:** **Context Precision**, **Context Recall**, **Faithfulness**, and **Answer Relevance** using actual questions, real generated answers, retrieved PDF chunks, and reference answers.
 - **Zero-download embeddings for Answer Relevance:** Wraps RouteWise's 384-d local `HashingEmbedder` in a LangChain `Embeddings` adapter (`RouteWiseLangChainEmbeddings`) so no 1–2.5 GB PyTorch install is required.
 - **Groq free-tier handling:** Runs sequentially (`max_workers=1`) with retry backoff and `strictness=1`. Never invents scores: any metric that fails or hits `NaN` is saved honestly as `null`.
 - **Saved to & viewed in:** [eval/results/ragas_eval_latest.json](eval/results/ragas_eval_latest.json) and the **Evaluation Results** tab inside Streamlit's **Developer / Admin View** (shows run date, dataset size, model/judge, real RAGAS badge, overall metrics, and per-question scores).
-- **Actual Measured RAGAS Results** (real run recorded `2026-12-12T14:53:14Z`, `groq:openai/gpt-oss-120b`, 5 fictional grounded compliance Q&A cases, `hashing` 384-d embeddings, status: `partial`):
-  - **Context Precision:** **`1.0000`** (`5/5` scored)
-  - **Context Recall:** **`1.0000`** (`5/5` scored)
-  - **Faithfulness:** **`1.0000`** (`1/5` scored — `rag-02` scored `1.0000`; 4/5 returned `null` honestly because reasoning model `openai/gpt-oss-120b` hit `LLMDidNotFinishException` on long markdown tables inside `max_tokens=2048` on Groq's free tier; no scores were invented)
-  - **Answer Relevance:** **`0.5278`** (`5/5` scored: `0.4415`–`0.6468`, reflecting lexical cosine via zero-download `HashingEmbedder` rather than dense neural embeddings)
-- *Dataset limitation:* 5 grounded fictional Q&A cases are ideal for fast free-tier local smoke testing and interview demonstration, not statistically exhaustive production benchmarking.
+- **Actual Measured RAGAS Results:** *Updated directly from `eval/results/ragas_eval_latest.json` below.*
+<!-- RAGAS_RESULTS_BLOCK -->
+- **Exact Retrieved Context Alignment:** `eval/run_ragas.py` wraps `compliance_rag_tool.run()` during `orchestrator.run()` (`rag_top_k=3`) and captures the **exact same retrieved passages** that were given to the model when generating each answer (`5/5 exact model contexts`), eliminating any mismatch between generation and evaluation.
+- **Error Recording & Honest Null Handling:** Each `(question, metric)` cell is scored individually via `metric.single_turn_ascore(sample)` with `reasoning_effort="low"` and `max_tokens=6144` for Groq's `openai/gpt-oss-120b` judge (fixing the earlier `LLMDidNotFinishException` on Faithfulness). Any failed cell records its exact sanitized error in both `per_question_results[i]["metric_errors"]` and top-level `errors`; `null` scores are **never** treated as `0.0` or counted as successful evaluations.
+- **Actual Measured RAGAS Results** (real completed run recorded `2026-12-12T15:28:46Z`, `groq:openai/gpt-oss-120b`, 5 fictional maritime dairy cold-chain Q&A cases, `hashing` 384-d embeddings, `5/5` exact model contexts, status: **`completed`**, `0` errors):
+  - **Context Precision:** **`0.8000`** (**`5/5`** questions scored)
+  - **Context Recall:** **`0.8500`** (**`5/5`** questions scored)
+  - **Faithfulness:** **`0.8619`** (**`5/5`** questions scored — per-question `1.0000`, `0.9000`, `0.8636`, `0.8235`, `0.7222`)
+  - **Answer Relevance:** **`0.6784`** (**`5/5`** questions scored — lexical cosine via zero-download `HashingEmbedder`)
+- *Limitations:* These results come from a **small fictional maritime dairy dataset (5 grounded cases)** for local quality tracking and interview walkthroughs. They are **not** proof of production performance or real-world regulatory/food-safety accuracy.
 
 ---
 
 ## 11. Testing, GitHub, Terraform & Local Run Instructions
 
 ### Running Unit & Integration Tests
+
 ```bash
 ruff check src tests eval scripts main.py app.py
 pytest -v
 ```
-All **39 unit and integration tests** run offline with zero API keys and verify guardrails, DB-level read-only enforcement, tenant isolation, PDF extraction & hybrid RAG, semantic cache TTL/isolation/invalidation, LangGraph routing/step-caps/timeouts/greetings/streaming, MCP stdio weather server, token-protected HITL review + email notifications, RAGAS adapters/error handling, and FastAPI endpoints.
 
-### GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml))
-- **`offline-ci` job (every push / PR, zero secrets):** Runs Ruff lint, PDF generation, `pytest`, `python -m eval.run_eval`, Terraform format & validation (`terraform fmt -check`, `terraform init -backend=false`, `terraform validate`), and uploads **`routewise-offline-eval-report`** as a downloadable workflow artifact.
-- **`ragas-eval` job (push to `main` or manual dispatch):** Checks if `GROQ_API_KEY` exists in GitHub **Settings → Secrets and variables → Actions** (never prints keys). If absent, skips cleanly without failing CI; if configured, runs `python -m eval.run_ragas` and uploads **`routewise-ragas-eval-report`** as a downloadable artifact.
+All **43 unit and integration tests** run offline with zero API keys and verify guardrails, DB-level read-only enforcement, 4-user local-dev login & server-verified sessions, tenant & per-user conversation isolation (API + Streamlit UI `AppTest` + `HTTP 401`/`403` enforcement), PDF extraction & hybrid RAG on fictional dairy SOPs, semantic cache TTL/isolation/invalidation, LangGraph routing/step-caps/timeouts/greetings/streaming, MCP stdio weather server, token-protected HITL review + email notifications, RAGAS error recording & null-safety, and FastAPI endpoints.
+
+### GitHub Actions CI/CD ([.github/workflows/ci.yml](.github/workflows/ci.yml) & [.github/workflows/ragas-eval.yml](.github/workflows/ragas-eval.yml))
+
+- **Main CI/CD Pipeline ([.github/workflows/ci.yml](.github/workflows/ci.yml), zero secrets / zero paid APIs, runs on push, PR & manual dispatch):**
+  1. **Code Quality, Tests & Offline Evaluation (`quality-tests-eval`):** Runs Ruff lint, fictional dairy PDF generation, all 44 `pytest` unit & integration tests, `python -m eval.run_eval`, and uploads **`routewise-offline-eval-report`** as a downloadable workflow artifact.
+  2. **Docker Image Build & Container Smoke Test (`docker-build`):** Builds both targets of [Dockerfile](Dockerfile) (`routewise-backend:ci` and `routewise-frontend:ci`) via Docker Buildx, starts the backend container, and verifies `GET /health` returns `"status":"ok"`.
+  3. **Terraform IaC Validation (`terraform-validate`):** Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` without AWS credentials or cloud deployment.
+- **Separate Manual RAGAS Workflow ([.github/workflows/ragas-eval.yml](.github/workflows/ragas-eval.yml)):** Triggered manually via **Actions → Run workflow** when `GROQ_API_KEY` is configured under GitHub **Settings → Secrets and variables → Actions** (never prints secrets); uploads **`routewise-ragas-eval-report`** as a downloadable artifact.
 - View runs & download artifacts at `https://github.com/DESMOND135/RouteWise-AI-Shipping-Risk-Assistant/actions`.
 
 ### Terraform Production Infrastructure-as-Code ([infra/terraform/](infra/terraform/README.md))
+
 - **Status:** **NOT deployed to AWS (\$0 cloud spend).**
 - **What it defines:** Modular AWS architecture across 6 modules (`network`, `iam`, `ecr`, `eks`, `data_stores`, `observability_secrets`) modeling Multi-AZ VPC/subnets/SGs, IAM roles/IRSA policy, encrypted ECR repos, EKS cluster + worker nodes, private encrypted RDS PostgreSQL 16 (Secrets Manager-managed password), optional ElastiCache Redis, Secrets Manager containers (no secret values in Terraform!), and CloudWatch Logs + Dashboard.
 - **Validated locally & in CI:** `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` (`Success! The configuration is valid.`). `terraform plan` / `apply` require AWS credentials and have **not** been run.
 
 ### Step-by-Step Local Setup & Run Guide
+
 ```powershell
 # 1. Create and activate Python 3.11+ virtual environment
 python -m venv .venv
@@ -326,7 +361,7 @@ streamlit run app.py
 - [src/routewise/hitl/review_queue.py](src/routewise/hitl/review_queue.py) — High-risk/low-confidence triggers and local review queue.
 - [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging (`logging_config.py`) and anonymized LangSmith tracing (`tracing.py`).
 - [eval/](eval/) — Fictional benchmark dataset (`eval_dataset.json`), `metrics.py` (EM/F1/ANLS), `run_eval.py` (offline), `run_ragas.py` (main RAGAS), and `results/`.
-- [tests/](tests/) — 39 unit & integration tests across 9 test modules.
+- [tests/](tests/) — 43 unit & integration tests across 10 test modules (including `test_user_isolation.py` covering 4-user local-dev login, salted password hashing, logout revocation, API + Streamlit UI isolation, and `HTTP 401`/`403` denial).
 - [infra/terraform/](infra/terraform/) — Validated, undeployed modular AWS production IaC + cost/prerequisite guide.
 - [docker-compose.yml](docker-compose.yml) & [docker/](docker/) — Optional local PostgreSQL (`init.sql` with `routewise_readonly`), Redis Stack, Weaviate, and LiteLLM proxy config.
 
@@ -335,12 +370,15 @@ streamlit run app.py
 ## 13. Interview Guide
 
 ### Problem & Users (30-Second Framing)
-> "Shipping operations and trade compliance teams have to cross-reference shipment records, regulatory PDFs, port weather, and maritime advisories before making routing or customs decisions. RouteWise AI is a locally runnable assistant that brings those four sources into one grounded, cited, safety-checked LangGraph workflow."
+>
+> "Maritime dairy logistics and cold-chain quality teams have to cross-reference sea-freight reefer telemetry (temperature excursions, compressor faults, ETAs), cold-chain & veterinary compliance SOPs, marine port weather, and port congestion advisories before making routing or release decisions. RouteWise AI is a locally runnable assistant that brings those four sources into one grounded, cited, safety-checked LangGraph workflow with per-user conversation isolation and token-protected human review."
 
 ### Basic Request Flow
+
 `Streamlit → FastAPI (SSE) → Load History/State → Input Guardrails → Tenant/User Semantic Cache → Single-Agent LangGraph Orchestrator (Tool Planning + Bounded Execution) → Streaming LLM Synthesis → HITL Risk Check → Full-Answer Output Guardrails → Persist & Cache`.
 
 ### Key Architectural Choices & Trade-offs
+
 1. **Single Orchestrator Agent vs. Multi-Agent:** Easier to trace, cap steps (`MAX_AGENT_STEPS=5`), enforce timeouts (`8s`), and debug in LangSmith without agent-loop overhead.
 2. **DB-Level Read-Only + Parameterized Queries vs. Open Text-to-SQL:** Sacrifices ad-hoc SQL flexibility in exchange for eliminating SQL injection, hallucinated columns, and cross-tenant data leaks—enforced at the database privilege layer, not just via LLM prompts.
 3. **Two-Layer Streaming Guardrails:** Per-chunk PII scrubbing keeps streaming fast (`ChatOpenAI.stream()` → SSE), while a final full-answer `guardrail_out` pass catches cross-chunk secrets or tenant-leakage markers.
@@ -348,5 +386,6 @@ streamlit run app.py
 5. **Dual Evaluation (Offline Deterministic + RAGAS):** Deterministic offline checks (EM, F1, ANLS, tool accuracy, safety) keep CI fast and free; RAGAS (`Context Precision`, `Context Recall`, `Faithfulness`, `Answer Relevance`) adds semantic LLM-as-a-judge quality scoring using zero-download local hashing embeddings.
 
 ### Implemented Locally vs. Production Improvements
+
 - **Implemented & Verified Locally:** Clean user/dev Streamlit UI, FastAPI JSON + genuine Groq SSE streaming, LangGraph orchestrator, SQLite read-only storage + conversation resume, local hybrid RAG with citations & insufficiency gating, semantic cache + shipment invalidation, guardrails, HITL queue placeholder, LangSmith anonymized tracing, offline eval + live Groq RAGAS, 36 tests, GitHub Actions CI, and validated AWS Terraform IaC.
 - **Next Steps for Real Production:** Deploy Terraform to AWS (EKS + RDS PostgreSQL with RLS + Secrets Manager + CloudWatch/Grafana), replace simplified sidebar auth with OIDC/JWT, wire Debezium CDC for automatic cache invalidation, upgrade to semantic embeddings + CrossEncoder/PaddleOCR/VLM for scanned/complex PDFs, add live commercial weather/AIS/Tavily feeds, and expand HITL into an RBAC approval workflow with SLAs.

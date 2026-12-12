@@ -74,18 +74,18 @@ _GREETING_RE = re.compile(
 )
 _KNOWN_PORTS = [
     "rotterdam",
-    "shanghai",
+    "auckland",
+    "piraeus",
+    "cork",
+    "genoa",
     "los angeles",
     "long beach",
     "hamburg",
     "singapore",
     "new york",
     "antwerp",
-    "mumbai",
-    "shenzhen",
-    "busan",
-    "yokohama",
 ]
+_DAIRY_PRODUCTS = ["milk", "cheese", "gouda", "mozzarella", "yoghurt", "yogurt", "butter"]
 
 
 def is_greeting_or_smalltalk(text: str) -> bool:
@@ -344,7 +344,19 @@ class RouteWiseOrchestrator:
                 "status",
                 "hold",
                 "delayed",
-                "hazmat",
+                "reefer",
+                "excursion",
+                "compressor",
+                "cold-chain",
+                "cold chain",
+                "milk",
+                "cheese",
+                "gouda",
+                "mozzarella",
+                "yoghurt",
+                "yogurt",
+                "butter",
+                "dairy",
                 "my orders",
                 "list all",
             )
@@ -357,12 +369,36 @@ class RouteWiseOrchestrator:
             and bool(re.search(r"\b(it|its|that|this|there)\b", q_lower))
         )
 
+        # Pure policy/SOP questions about dairy temperature bands or rules shouldn't dump shipment tables unless asked
+        asks_policy_only = (
+            not shp_matches
+            and not is_followup_ref
+            and any(
+                phrase in q_lower
+                for phrase in (
+                    "what temperature",
+                    "storage temperature",
+                    "what documents",
+                    "what steps",
+                    "what actions",
+                    "how do we resolve",
+                    "protocol",
+                    "sop",
+                    "rules for",
+                    "policy",
+                    "band",
+                    "threshold",
+                )
+            )
+            and not any(w in q_lower for w in ("shipment", "shipments", "list", "show", "active", "status", "eta"))
+        )
+
         if shp_matches:
             for sid in shp_matches[:2]:
                 plan.append({"tool": "shipment_tool", "args": {"shipment_id": sid}})
         elif is_followup_ref:
             plan.append({"tool": "shipment_tool", "args": {"shipment_id": prior_shipments[0]}})
-        elif wants_shipment:
+        elif wants_shipment and not asks_policy_only:
             status_filter = None
             if "hold" in q_lower:
                 status_filter = "CUSTOMS_HOLD"
@@ -376,9 +412,12 @@ class RouteWiseOrchestrator:
                 status_filter = "BOOKED"
 
             matched_port = next((p for p in _KNOWN_PORTS if p in q_lower), None)
-            hazmat_only = any(
+            matched_product = next((p for p in _DAIRY_PRODUCTS if p in q_lower), None)
+            if matched_product == "yogurt":
+                matched_product = "yoghurt"
+            cold_chain_alert_only = any(
                 w in q_lower
-                for w in ("hazmat", "dangerous", "flammable", "lithium", "un3480", "un1993")
+                for w in ("excursion", "alert", "breach", "compressor", "fault", "spoilage")
             )
             plan.append(
                 {
@@ -386,7 +425,8 @@ class RouteWiseOrchestrator:
                     "args": {
                         "status": status_filter,
                         "port": matched_port,
-                        "hazmat_only": hazmat_only,
+                        "product": matched_product,
+                        "cold_chain_alert_only": cold_chain_alert_only,
                     },
                 }
             )
@@ -400,37 +440,38 @@ class RouteWiseOrchestrator:
                 "regulation",
                 "rule",
                 "policy",
+                "sop",
+                "protocol",
                 "requirement",
                 "require",
                 "document",
-                "ics2",
-                "isf",
-                "cbp",
-                "imdg",
-                "lithium",
-                "battery",
-                "un3480",
-                "un1993",
-                "un 38.3",
-                "hazmat",
-                "dangerous",
-                "sanction",
-                "dual-use",
-                "dual use",
-                "eccn",
-                "euc",
+                "temperature",
+                "temp",
                 "cold-chain",
+                "cold chain",
                 "reefer",
-                "gdp",
+                "excursion",
+                "quarantine",
+                "spoilage",
+                "shelf life",
+                "compressor",
+                "calibration",
+                "pti",
+                "pre-trip",
+                "veterinary",
+                "sanitary",
+                "health certificate",
+                "thermograph",
+                "data-logger",
+                "pasteur",
                 "hold",
                 "risk",
                 "certificate",
                 "filing",
-                "liquidated damages",
-                "penalty",
-                "flash point",
-                "aviation",
-                "drone",
+                "human review",
+                "escalat",
+                "mars",
+                "rocket",
                 "spacecraft",
             )
         )
@@ -572,6 +613,8 @@ class RouteWiseOrchestrator:
                         shipment_id=tool_args.get("shipment_id"),
                         status=tool_args.get("status"),
                         port=tool_args.get("port"),
+                        product=tool_args.get("product"),
+                        cold_chain_alert_only=bool(tool_args.get("cold_chain_alert_only", False)),
                         hazmat_only=bool(tool_args.get("hazmat_only", False)),
                     )
                     shipments.extend(out.get("shipments", []))
@@ -605,6 +648,12 @@ class RouteWiseOrchestrator:
                                 "document",
                                 "hold",
                                 "risk",
+                                "temperature",
+                                "cold-chain",
+                                "cold chain",
+                                "excursion",
+                                "spoilage",
+                                "compressor",
                             )
                         ):
                             if (
@@ -617,7 +666,8 @@ class RouteWiseOrchestrator:
                                         "args": {
                                             "query": (
                                                 f"{state['sanitized_question']} "
-                                                f"{s0.get('cargo_description', '')} "
+                                                f"{s0.get('product_type', '')} "
+                                                f"{s0.get('cold_chain_status', '')} "
                                                 f"{s0.get('destination_port', '')} "
                                                 f"{s0.get('customs_status', '')}"
                                             ).strip()
@@ -630,7 +680,8 @@ class RouteWiseOrchestrator:
                     if shipments:
                         s0 = shipments[0]
                         query = (
-                            f"{query} {s0.get('cargo_description', '')} "
+                            f"{query} {s0.get('product_type', '')} "
+                            f"{s0.get('cold_chain_status', '')} "
                             f"{s0.get('hs_code', '')} {s0.get('customs_status', '')}"
                         )
                     out = self._invoke_with_timeout(self.compliance_tool.run, query=query)
@@ -761,9 +812,10 @@ class RouteWiseOrchestrator:
                 return "Goodbye! Feel free to return anytime you need help evaluating a shipment or compliance requirement."
             return (
                 "Hello! I'm doing well, thank you for asking. "
-                "I'm **RouteWise AI**, your international shipping risk assistant. "
-                "I can help you check sample shipment records, compliance documentation, "
-                "port weather forecasts, and maritime advisories. What would you like to look into today?"
+                "I'm **RouteWise AI**, your maritime dairy cold-chain shipping risk assistant. "
+                "I can help you check fictional sea-freight dairy shipments (milk, cheese, "
+                "yoghurt, butter), cold-chain SOPs, port weather forecasts, and maritime "
+                "reefer advisories. What would you like to look into today?"
             )
 
         sections: list[str] = []
@@ -775,31 +827,38 @@ class RouteWiseOrchestrator:
 
         if any(t["tool_name"] == "shipment_tool" for t in (state.get("tool_traces") or [])):
             if shipments:
-                lines = ["### Shipment Records (Fictional Sample Data)"]
+                lines = ["### Maritime Dairy Shipment Records (Fictional Sample Data)"]
                 for s in shipments:
-                    hazmat_txt = f"Yes ({s['hazmat_class']})" if s["is_hazmat"] else "No"
+                    cur_temp = (
+                        f"{s['current_temp_c']:+.1f}C"
+                        if s.get("current_temp_c") is not None
+                        else "N/A"
+                    )
                     lines.append(
-                        f"- **{s['shipment_id']}** ({s['status']} | Customs: `{s['customs_status']}`): "
+                        f"- **{s['shipment_id']}** — **{s.get('product_type') or s['cargo_description']}** "
+                        f"({s.get('quantity') or 'Reefer'} | Status: `{s['status']}` | "
+                        f"Cold-Chain: `{s.get('cold_chain_status', 'NOMINAL')}` | "
+                        f"Temp: `{cur_temp}` vs required `{s.get('required_temp_c', 'N/A')}` | "
+                        f"Customs: `{s['customs_status']}`): "
                         f"{s['origin_port']} -> {s['destination_port']} via {s['carrier']} "
-                        f"({s['vessel_name']}), ETA `{s['eta_utc']}`. "
-                        f"Cargo: {s['cargo_description']} (HS `{s['hs_code']}`, "
-                        f"Incoterms `{s['incoterms']}`, Value USD {s['cargo_value_usd']:,.0f}, "
-                        f"Hazmat: {hazmat_txt}). Notes: {s['risk_notes']}"
+                        f"({s['vessel_name']}), ETA `{s['eta_utc']}`, "
+                        f"HS `{s['hs_code']}`, Incoterms `{s['incoterms']}`, "
+                        f"Value USD {s['cargo_value_usd']:,.0f}. Notes: {s['risk_notes']}"
                     )
                 sections.append("\n".join(lines))
             else:
                 sections.append(
-                    "### Shipment Records\n"
-                    f"No matching shipment records were found within your workspace (`{state['tenant_id']}`)."
+                    "### Maritime Dairy Shipment Records\n"
+                    f"No matching fictional dairy shipment records were found within your workspace (`{state['tenant_id']}`)."
                 )
 
         if rag is not None:
             if rag.get("has_sufficient_evidence"):
-                lines = ["### Compliance Guidance (Fictional Sample Policies)"]
+                lines = ["### Cold-Chain & Compliance Guidance (Fictional Sample Policies — Not Legal Advice)"]
                 for p in rag.get("passages", [])[:3]:
                     snippet = p["text"].replace("\n", " ").strip()
                     snippet = re.sub(
-                        r"DISCLAIMER:\s*FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT[^.]*\.\s*DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE\.\s*",
+                        r"DISCLAIMER:\s*FICTIONAL[^.]*\.\s*NOT REAL[^.]*\.\s*",
                         "",
                         snippet,
                         flags=re.IGNORECASE,

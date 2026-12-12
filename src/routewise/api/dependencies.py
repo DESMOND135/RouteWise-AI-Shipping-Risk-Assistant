@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from routewise.agent.orchestrator import RouteWiseOrchestrator
+from routewise.auth.local_auth import LocalAuthService
 from routewise.cache.semantic_cache import SemanticCache
 from routewise.config import Settings, get_settings
 from routewise.hitl.review_queue import HitlReviewQueue
@@ -37,6 +38,7 @@ class AppContainer:
     retriever: ComplianceRetriever
     semantic_cache: SemanticCache
     hitl_queue: HitlReviewQueue
+    auth_service: LocalAuthService
     llm_gateway: LLMGateway
     orchestrator: RouteWiseOrchestrator
     langsmith_enabled: bool
@@ -78,6 +80,8 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
     retriever = ComplianceRetriever(embedder=embedder, store=doc_store, settings=cfg)
     semantic_cache = SemanticCache(embedder=embedder, settings=cfg)
     hitl_queue = HitlReviewQueue(db=db, settings=cfg)
+    auth_service = LocalAuthService(db=db, settings=cfg)
+    auth_service.ensure_local_dev_users()
     llm_gateway = LLMGateway(settings=cfg)
 
     orchestrator = RouteWiseOrchestrator(
@@ -102,6 +106,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         retriever=retriever,
         semantic_cache=semantic_cache,
         hitl_queue=hitl_queue,
+        auth_service=auth_service,
         llm_gateway=llm_gateway,
         orchestrator=orchestrator,
         langsmith_enabled=langsmith_enabled,

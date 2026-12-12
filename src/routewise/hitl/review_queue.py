@@ -76,15 +76,28 @@ class HitlReviewQueue:
             val = float(shp.get("cargo_value_usd", 0.0))
             if val >= self.settings.hitl_high_value_usd:
                 reasons.append(
-                    f"High-value cargo ({shp['shipment_id']}: USD {val:,.0f} >= "
+                    f"High-value dairy cargo ({shp['shipment_id']}: USD {val:,.0f} >= "
                     f"USD {self.settings.hitl_high_value_usd:,.0f})"
                 )
             c_status = str(shp.get("customs_status", "")).upper()
             if "HOLD" in c_status or "DUAL_USE" in c_status:
                 reasons.append(
-                    f"Active customs/regulatory hold on {shp['shipment_id']} ({c_status})"
+                    f"Active customs/veterinary hold on {shp['shipment_id']} ({c_status})"
                 )
-            if shp.get("is_hazmat"):
+            cc_status = str(shp.get("cold_chain_status", "NOMINAL")).upper()
+            if cc_status != "NOMINAL":
+                reasons.append(
+                    f"Active dairy cold-chain alert on {shp['shipment_id']} "
+                    f"({cc_status}, current={shp.get('current_temp_c')}C vs req={shp.get('required_temp_c')})"
+                )
+                high_wx = any(
+                    str(w.get("risk_level", "")).upper() == "HIGH" for w in weather_results
+                )
+                if high_wx:
+                    reasons.append(
+                        f"Combined Cold-Chain Alert ({cc_status}) + Severe Marine Weather risk for {shp['shipment_id']}"
+                    )
+            elif shp.get("is_hazmat"):
                 high_wx = any(
                     str(w.get("risk_level", "")).upper() == "HIGH" for w in weather_results
                 )
@@ -220,6 +233,7 @@ class HitlReviewQueue:
             risk_reasons=_parse_list(row["risk_reasons_json"]),
             reviewer_note=row.get("reviewer_note") or "",
             email_status=row.get("email_status") or "NOT_SENT",
+            email_error=row.get("email_error") or "",
             approved_answer=row["draft_answer"] if status == "APPROVED" else None,
             updated_at=str(row["updated_at"]),
         )

@@ -12,9 +12,9 @@ class ComplianceRAGTool:
 
     name = "compliance_rag_tool"
     description = (
-        "Search fictional international shipping compliance PDFs (EU ICS2, UN3480 lithium "
-        "batteries, US CBP ISF 10+2, IMDG hazmat SOP, sanctions/dual-use screening) and "
-        "return grounded excerpts with document name and page number citations."
+        "Search fictional maritime dairy cold-chain compliance PDFs (temperature bands, "
+        "excursion/quarantine rules, veterinary certificate holds, reefer failure & storm "
+        "contingency SOPs) and return grounded excerpts with document name and page citations."
     )
 
     def __init__(self, retriever: ComplianceRetriever) -> None:

@@ -3,15 +3,18 @@
 Run locally (after starting the FastAPI backend with `uvicorn main:app --reload`):
     streamlit run app.py
 
-UI design:
-- Ordinary user view (default): Clean chatbot with visible SSE response streaming,
-  document citations when compliance sources are used, and a clear alert when
-  human review is recommended. Technical/debugging details (model name, cache
-  status, latency, tool calls, router fallback, LangSmith status, health) are
-  hidden from ordinary users.
-- Developer / Admin View (sidebar toggle, off by default): Exposes diagnostics,
-  streaming vs. non-streaming toggle, cache invalidation, system health,
-  fictional shipment records table, and the local human-review queue.
+Local-Development Login & Per-User Isolation Design:
+- Before the chatbot opens, the user signs in with one of four fictional local-dev
+  accounts (`user1`, `user2`, `user3`, `user4`).
+- The backend verifies the salted PBKDF2 password hash and returns a server-side
+  session token (`Authorization: Bearer <token>`). All chat, conversation, shipment,
+  cache, and review calls are authenticated via this session token — the backend
+  NEVER trusts a frontend-supplied `user_id` or `tenant_id`.
+- Logging out revokes the server-side session and wipes all visible chat messages,
+  `conversation_id`, and queued prompts so another user can never see previous messages
+  or receive an in-flight streamed reply.
+- IMPORTANT: This local-development login and credential helper are strictly for local
+  testing (`APP_ENV=local`) and are NOT a complete production authentication system.
 """
 
 from __future__ import annotations
@@ -25,25 +28,66 @@ import httpx
 import streamlit as st
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-RESULTS_DIR = Path(__file__).resolve().parent / "eval" / "results"
+APP_ENV = os.getenv("APP_ENV", "local").strip().lower()
+PROJECT_ROOT = Path(__file__).resolve().parent
+RESULTS_DIR = PROJECT_ROOT / "eval" / "results"
+LOCAL_CREDS_TXT_PATH = PROJECT_ROOT / ".routewise_local" / "LOCAL_DEV_TEST_CREDENTIALS.txt"
+LOCAL_CREDS_JSON_PATH = PROJECT_ROOT / ".routewise_local" / "local_dev_credentials.json"
 
-TENANT_USERS = {
-    "tenant-acme": ["alice-ops", "bob-logistics"],
-    "tenant-globex": ["carol-trade"],
-}
+DEFAULT_DEV_ACCOUNTS = [
+    {"username": "user1", "display_name": "User 1 — Dairy Ops (Acme)", "tenant_id": "tenant-acme"},
+    {"username": "user2", "display_name": "User 2 — Cold-Chain QA (Acme)", "tenant_id": "tenant-acme"},
+    {"username": "user3", "display_name": "User 3 — Reefer Logistics (Acme)", "tenant_id": "tenant-acme"},
+    {"username": "user4", "display_name": "User 4 — Trade Compliance (Globex)", "tenant_id": "tenant-globex"},
+]
 
 SAMPLE_PROMPTS = [
-    "Assess risk, weather, and compliance requirements for shipment SHP-2026-1001.",
-    "Why is shipment SHP-2026-1002 on customs hold and how do we resolve it?",
-    "What documents are needed for UN3480 lithium-ion batteries entering Rotterdam?",
-    "What is the latest maritime advisory on Red Sea and Cape of Good Hope rerouting?",
+    "Assess cold-chain risk, Rotterdam weather, and compliance SOPs for milk shipment SHP-2026-1001.",
+    "Why is Aged Gouda Cheese shipment SHP-2026-1002 on customs hold at New York, and how do we resolve it?",
+    "What storage temperature and excursion rules apply to chilled milk, yoghurt, cheese, and frozen butter?",
+    "Check delayed Greek yoghurt shipment SHP-2026-1003 and Hamburg reefer congestion advisories.",
 ]
 
 
-def _get_json(path: str, params: dict[str, Any] | None = None) -> Any | None:
+def _auth_headers(token: str | None = None) -> dict[str, str]:
+    tok = token
+    if tok is None:
+        sess = st.session_state.get("auth_session") or {}
+        tok = sess.get("token")
+    if tok:
+        return {"Authorization": f"Bearer {tok}"}
+    return {}
+
+
+def _clear_chat_state() -> None:
+    """Immediately wipe all visible chat state so nothing leaks across users."""
+    st.session_state.messages = []
+    st.session_state.conversation_id = None
+    st.session_state.queued_prompt = None
+    st.session_state.messages_owner = None
+
+
+def _handle_unauthorized() -> None:
+    st.session_state.auth_session = None
+    st.session_state.session_epoch = int(st.session_state.get("session_epoch", 0)) + 1
+    _clear_chat_state()
+
+
+def _get_json(
+    path: str,
+    params: dict[str, Any] | None = None,
+    token: str | None = None,
+) -> Any | None:
     try:
         with httpx.Client(timeout=10.0) as client:
-            resp = client.get(f"{API_BASE_URL}{path}", params=params)
+            resp = client.get(
+                f"{API_BASE_URL}{path}",
+                params=params,
+                headers=_auth_headers(token),
+            )
+            if resp.status_code == 401:
+                _handle_unauthorized()
+                return None
             if resp.status_code == 200:
                 return resp.json()
             return None
@@ -52,25 +96,47 @@ def _get_json(path: str, params: dict[str, Any] | None = None) -> Any | None:
 
 
 def _post_json(
-    path: str, payload: dict[str, Any], params: dict[str, Any] | None = None
+    path: str,
+    payload: dict[str, Any],
+    params: dict[str, Any] | None = None,
+    token: str | None = None,
 ) -> tuple[int, Any]:
     with httpx.Client(timeout=45.0) as client:
-        resp = client.post(f"{API_BASE_URL}{path}", json=payload, params=params)
+        resp = client.post(
+            f"{API_BASE_URL}{path}",
+            json=payload,
+            params=params,
+            headers=_auth_headers(token),
+        )
         try:
             body = resp.json()
         except Exception:
             body = {"detail": resp.text}
+        if resp.status_code == 401 and not path.startswith("/api/v1/auth/login"):
+            _handle_unauthorized()
         return resp.status_code, body
 
 
-def _stream_chat(payload: dict[str, Any], placeholder) -> dict[str, Any] | None:
+def _stream_chat(payload: dict[str, Any], placeholder, token: str) -> dict[str, Any] | None:
     """Consume live Server-Sent Events from POST /api/v1/chat/stream and render tokens gradually."""
     accumulated = ""
     final_data: dict[str, Any] | None = None
     current_event = "message"
 
     with httpx.Client(timeout=60.0) as client:
-        with client.stream("POST", f"{API_BASE_URL}/api/v1/chat/stream", json=payload) as resp:
+        with client.stream(
+            "POST",
+            f"{API_BASE_URL}/api/v1/chat/stream",
+            json=payload,
+            headers=_auth_headers(token),
+        ) as resp:
+            if resp.status_code == 401:
+                _handle_unauthorized()
+                placeholder.error("Your session expired or was logged out. Please sign in again.")
+                return None
+            if resp.status_code == 403:
+                placeholder.error("Access denied: you cannot access another user's conversation.")
+                return None
             if resp.status_code != 200:
                 placeholder.error("Unable to get a response from the assistant right now.")
                 return None
@@ -107,8 +173,178 @@ def _stream_chat(payload: dict[str, Any], placeholder) -> dict[str, Any] | None:
     return final_data
 
 
-def _fetch_live_review_status(tenant_id: str, review_id: str) -> dict[str, Any] | None:
-    return _get_json(f"/api/v1/reviews/{review_id}/status", {"tenant_id": tenant_id})
+def _load_conversation_into_session(
+    tenant_id: str, username: str, conversation_id: str, token: str
+) -> bool:
+    """Load an authenticated user's own conversation from the backend."""
+    detail = _get_json(f"/api/v1/conversations/{conversation_id}", token=token)
+    if not detail:
+        return False
+    # Defense-in-depth: confirm backend response matches the signed-in user
+    if detail.get("user_id") != username or detail.get("tenant_id") != tenant_id:
+        return False
+    st.session_state.conversation_id = detail["conversation_id"]
+    st.session_state.messages = [
+        {
+            "role": m["role"],
+            "content": m["content"],
+            "meta": m.get("metadata") or {},
+        }
+        for m in detail.get("messages", [])
+    ]
+    st.session_state.messages_owner = (tenant_id, username)
+    st.session_state.user_active_conv[(tenant_id, username)] = detail["conversation_id"]
+    return True
+
+
+def _ensure_authenticated_chat_state(tenant_id: str, username: str, token: str) -> None:
+    """Guarantee visible chat messages ALWAYS belong strictly to the signed-in user.
+
+    Whenever `messages_owner` does not match `(tenant_id, username)`:
+    - Immediately wipes any prior messages / conversation_id / queued prompt.
+    - Loads the signed-in user's own latest saved conversation from the backend,
+      or opens a completely empty chatbot if they have none.
+    """
+    current_owner = (tenant_id, username)
+    if st.session_state.get("messages_owner") == current_owner:
+        return
+
+    _clear_chat_state()
+    st.session_state.messages_owner = current_owner
+
+    if current_owner in st.session_state.user_active_conv:
+        target_id = st.session_state.user_active_conv[current_owner]
+    else:
+        convs = _get_json("/api/v1/conversations", token=token) or []
+        target_id = convs[0]["conversation_id"] if convs else None
+
+    if target_id:
+        loaded = _load_conversation_into_session(tenant_id, username, target_id, token)
+        if not loaded:
+            _clear_chat_state()
+            st.session_state.messages_owner = current_owner
+            st.session_state.user_active_conv[current_owner] = None
+
+
+def _render_local_login_screen() -> None:
+    """Render the local-development login gate before opening the chatbot."""
+    st.title("RouteWise AI — Local-Development Sign In")
+    st.caption(
+        "Maritime Dairy Cold-Chain Risk Assistant — Sign in with one of the four fictional "
+        "local test accounts (`user1`–`user4`) to open your private conversation workspace."
+    )
+    st.warning(
+        "**LOCAL DEVELOPMENT ONLY:** This demonstration login exists solely to test "
+        "per-user session and conversation isolation locally. It is **not** a complete "
+        "production authentication system and must not be enabled in a public deployment."
+    )
+
+    accounts_resp = _get_json("/api/v1/auth/dev-accounts", token="")
+    accounts = (
+        accounts_resp.get("accounts")
+        if isinstance(accounts_resp, dict) and accounts_resp.get("accounts")
+        else DEFAULT_DEV_ACCOUNTS
+    )
+    labels = {
+        f"{a['username']} — {a['display_name']} ({a['tenant_id']})": a["username"]
+        for a in accounts
+    }
+
+    col_form, col_creds = st.columns([1.2, 1.0], gap="large")
+
+    with col_form:
+        st.subheader("Sign In")
+        selected_label = st.selectbox(
+            "Select Local Test User",
+            list(labels.keys()),
+            index=0,
+            key="login_user_picker",
+        )
+        picked_username = labels[selected_label]
+
+        username_input = st.text_input(
+            "Username",
+            value=picked_username,
+            key=f"login_username_{picked_username}",
+        )
+        password_input = st.text_input(
+            "Password",
+            type="password",
+            placeholder="Paste the local test password for this user",
+            key=f"login_password_{picked_username}",
+        )
+        submitted = st.button(
+            "Sign In",
+            key="local_login_submit",
+            type="primary",
+            use_container_width=True,
+        )
+
+        if submitted:
+            try:
+                code, body = _post_json(
+                    "/api/v1/auth/login",
+                    {"username": username_input.strip(), "password": password_input},
+                    token="",
+                )
+            except Exception:
+                st.error(
+                    f"Unable to reach the RouteWise backend at `{API_BASE_URL}`. "
+                    "Please verify FastAPI is running."
+                )
+                return
+
+            if code == 200 and body.get("session_token"):
+                user_info = body["user"]
+                st.session_state.session_epoch = int(st.session_state.get("session_epoch", 0)) + 1
+                _clear_chat_state()
+                st.session_state.auth_session = {
+                    "token": body["session_token"],
+                    "username": user_info["username"],
+                    "display_name": user_info["display_name"],
+                    "tenant_id": user_info["tenant_id"],
+                    "expires_at": user_info["expires_at"],
+                }
+                _ensure_authenticated_chat_state(
+                    tenant_id=user_info["tenant_id"],
+                    username=user_info["username"],
+                    token=body["session_token"],
+                )
+                st.rerun()
+            else:
+                st.error(body.get("detail", "Invalid username or password."))
+
+    with col_creds:
+        if APP_ENV == "local":
+            st.subheader("Local-Development Test Credentials")
+            st.caption(
+                "**DEVELOPMENT-ONLY PANEL** (disabled outside `APP_ENV=local`). "
+                "Passwords are stored hashed in the local DB and saved locally in the "
+                "gitignored file `.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`."
+            )
+            with st.expander("Show local test usernames & passwords (copy here)", expanded=True):
+                if LOCAL_CREDS_JSON_PATH.exists():
+                    try:
+                        creds = json.loads(LOCAL_CREDS_JSON_PATH.read_text(encoding="utf-8"))
+                        for acc in accounts:
+                            u = acc["username"]
+                            pw = creds.get(u, "")
+                            if pw:
+                                st.markdown(
+                                    f"**`{u}`** ({acc['display_name']} | `{acc['tenant_id']}`)"
+                                )
+                                st.code(pw, language="text")
+                    except Exception:
+                        st.info(f"Open `{LOCAL_CREDS_TXT_PATH}` locally to view test passwords.")
+                else:
+                    st.info(
+                        "Start the local FastAPI backend first to generate "
+                        "`.routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt`."
+                    )
+
+
+def _fetch_live_review_status(review_id: str) -> dict[str, Any] | None:
+    return _get_json(f"/api/v1/reviews/{review_id}/status")
 
 
 def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) -> None:
@@ -119,7 +355,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
         "token delivered in the reviewer email notification."
     )
 
-    if st.button("← Back to Chat Assistant"):
+    if st.button("← Back to RouteWise AI"):
         st.query_params.clear()
         st.rerun()
 
@@ -164,7 +400,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
     if item["status"] == "PENDING_REVIEW":
         note = st.text_area(
             "Reviewer note (shown to the user after approval or rejection)",
-            placeholder="e.g., Verified UN 38.3 summary and North Sea storm contingency.",
+            placeholder="e.g., Verified milk reefer temperature log and Rotterdam storm contingency.",
         )
         c1, c2 = st.columns(2)
         if c1.button("Approve Response", type="primary", use_container_width=True):
@@ -172,6 +408,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
                 f"/api/v1/reviews/{review_id}/decision",
                 {"decision": "APPROVED", "approval_token": token, "reviewer_note": note},
                 params={"tenant_id": tenant_id},
+                token="",
             )
             if code == 200:
                 st.success("Response APPROVED. The user can now view the approved answer in chat.")
@@ -183,6 +420,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
                 f"/api/v1/reviews/{review_id}/decision",
                 {"decision": "REJECTED", "approval_token": token, "reviewer_note": note},
                 params={"tenant_id": tenant_id},
+                token="",
             )
             if code == 200:
                 st.warning("Response REJECTED. The user will see a clear rejection notice in chat.")
@@ -198,23 +436,50 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
             st.markdown(f"**Reviewer Note:** {item['reviewer_note']}")
 
 
-def _render_user_message(content: str, meta: dict[str, Any], tenant_id: str, msg_key: str) -> None:
+def _render_user_message(content: str, meta: dict[str, Any], msg_key: str) -> None:
     """Render an assistant message honoring live Human-in-the-Loop approval state."""
     hitl = (meta or {}).get("hitl") or {}
     review_id = hitl.get("review_id") if hitl.get("requires_review") else None
 
     if review_id:
-        live = _fetch_live_review_status(tenant_id=tenant_id, review_id=review_id)
+        live = _fetch_live_review_status(review_id=review_id)
         status = (live or {}).get("status") or hitl.get("status", "PENDING_REVIEW")
         reasons = (live or {}).get("risk_reasons") or hitl.get("reasons") or []
         note = (live or {}).get("reviewer_note") or hitl.get("reviewer_note") or ""
 
         if status == "PENDING_REVIEW":
             reason_bullets = "\n".join(f"- {r}" for r in reasons)
+            email_status = str((live or {}).get("email_status") or hitl.get("email_status") or "NOT_SENT").upper()
+            email_error = str((live or {}).get("email_error") or hitl.get("email_error") or "").strip()
+
+            if email_status == "SENT":
+                delivery_notice = (
+                    "A reviewer email notification was **accepted by the configured SMTP server**. "
+                    "The full response will be shown here once approved."
+                )
+            elif email_status == "SIMULATED":
+                delivery_notice = (
+                    "**No real email was sent** — email delivery is currently in local **simulated mode** "
+                    "(`EMAIL_PROVIDER=simulated`). This review is saved in the local Human Review Queue "
+                    "(and logged in the Simulated Email Outbox under Developer / Admin View). "
+                    "To send real emails, configure `EMAIL_PROVIDER=smtp` and your SMTP credentials in `.env`."
+                )
+            elif email_status == "FAILED":
+                err_txt = f" (`{email_error}`)" if email_error else ""
+                delivery_notice = (
+                    f"**No email was sent** — SMTP email delivery failed{err_txt}. "
+                    "This review remains safely saved in the local Human Review Queue for manual review."
+                )
+            else:
+                delivery_notice = (
+                    "**No email was sent** — real email delivery is not configured (`REVIEWER_EMAIL` / SMTP). "
+                    "This review remains safely saved in the local Human Review Queue."
+                )
+
             st.warning(
                 f"**Pending Human Review** (`{review_id}`)\n\n"
-                "This shipping risk assessment triggered human compliance review and has been "
-                "sent to a reviewer. The full response will be shown here once approved.\n\n"
+                f"This shipping risk assessment triggered human compliance review.\n\n"
+                f"{delivery_notice}\n\n"
                 + (f"**Triggers:**\n{reason_bullets}" if reason_bullets else "")
             )
             if st.button("Refresh Review Status", key=f"refresh_{msg_key}_{review_id}"):
@@ -226,7 +491,7 @@ def _render_user_message(content: str, meta: dict[str, Any], tenant_id: str, msg
             st.error(
                 f"**Rejected During Human Review** (`{review_id}`)\n\n"
                 "A compliance reviewer rejected this draft response, so it cannot be released. "
-                "Please contact your trade compliance team for manual guidance."
+                "Please contact your cold-chain quality/compliance team for manual guidance."
                 + note_block
             )
             return
@@ -303,19 +568,26 @@ def _render_developer_diagnostics(meta: dict[str, Any]) -> None:
 
 def _render_chat_panel(
     tenant_id: str,
-    user_id: str,
+    username: str,
+    session_token: str,
     use_streaming: bool,
     bypass_cache: bool,
     dev_mode: bool,
 ) -> None:
     if not st.session_state.messages:
         st.markdown(
-            "Ask about your shipments, customs and compliance rules, port weather, or maritime advisories."
+            "Ask about your sea-freight dairy shipments (milk, cheese, yoghurt, butter), "
+            "cold-chain storage & excursion SOPs, port weather, or maritime reefer advisories."
         )
-        cols = st.columns(2)
-        for idx, prompt_text in enumerate(SAMPLE_PROMPTS):
-            if cols[idx % 2].button(prompt_text, key=f"sample_{idx}", use_container_width=True):
-                st.session_state.queued_prompt = prompt_text
+        with st.expander("Optional example questions (click to send)", expanded=False):
+            cols = st.columns(2)
+            for idx, prompt_text in enumerate(SAMPLE_PROMPTS):
+                if cols[idx % 2].button(
+                    prompt_text,
+                    key=f"sample_{tenant_id}_{username}_{idx}",
+                    use_container_width=True,
+                ):
+                    st.session_state.queued_prompt = prompt_text
 
     for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
@@ -323,8 +595,7 @@ def _render_chat_panel(
                 _render_user_message(
                     msg["content"],
                     msg.get("meta") or {},
-                    tenant_id=tenant_id,
-                    msg_key=str(idx),
+                    msg_key=f"{tenant_id}_{username}_{idx}",
                 )
                 if dev_mode and msg.get("meta"):
                     _render_developer_diagnostics(msg["meta"])
@@ -332,20 +603,24 @@ def _render_chat_panel(
                 st.markdown(msg["content"])
 
     user_input = st.chat_input(
-        "Ask about a shipment, compliance documents, port weather, or maritime advisories..."
+        "Type your dairy shipping, cold-chain, weather, or port advisory question...",
+        key=f"chat_input_{tenant_id}_{username}_{st.session_state.session_epoch}",
     )
-    prompt = user_input or st.session_state.queued_prompt
+    prompt = user_input if user_input else st.session_state.queued_prompt
     st.session_state.queued_prompt = None
 
     if prompt:
+        req_epoch = int(st.session_state.session_epoch)
+        req_owner = (tenant_id, username)
         st.session_state.messages.append({"role": "user", "content": prompt, "meta": {}})
         with st.chat_message("user"):
             st.markdown(prompt)
 
+        # Note: Backend authoritatively derives user_id and tenant_id from the Bearer session token
         req_payload = {
             "message": prompt,
             "conversation_id": st.session_state.conversation_id,
-            "user_id": user_id,
+            "user_id": username,
             "tenant_id": tenant_id,
             "bypass_cache": bypass_cache,
         }
@@ -355,10 +630,10 @@ def _render_chat_panel(
             response_data: dict[str, Any] | None = None
             try:
                 if use_streaming:
-                    response_data = _stream_chat(req_payload, placeholder)
+                    response_data = _stream_chat(req_payload, placeholder, token=session_token)
                 else:
                     placeholder.markdown("*Reviewing your request...*")
-                    code, body = _post_json("/api/v1/chat", req_payload)
+                    code, body = _post_json("/api/v1/chat", req_payload, token=session_token)
                     if code == 200:
                         response_data = body
                         placeholder.markdown(body["answer"])
@@ -369,17 +644,21 @@ def _render_chat_panel(
                     "Unable to reach the RouteWise service. Please verify the local backend is running."
                 )
 
-            if response_data:
+            # Guard against appending an in-flight response if user logged out or switched mid-stream
+            still_same_session = (
+                int(st.session_state.get("session_epoch", -1)) == req_epoch
+                and st.session_state.get("messages_owner") == req_owner
+            )
+            if response_data and still_same_session:
                 st.session_state.conversation_id = response_data["conversation_id"]
+                st.session_state.user_active_conv[req_owner] = response_data["conversation_id"]
                 hitl = response_data.get("hitl") or {}
                 if hitl.get("requires_review") and hitl.get("status") == "PENDING_REVIEW":
-                    # Gate unapproved high-risk drafts behind human approval in chat
                     placeholder.empty()
                     _render_user_message(
                         response_data["answer"],
                         response_data,
-                        tenant_id=tenant_id,
-                        msg_key="live",
+                        msg_key=f"live_{tenant_id}_{username}",
                     )
                 else:
                     _render_citations_only(response_data)
@@ -407,10 +686,12 @@ def _load_eval_json(filename: str) -> dict[str, Any] | None:
 def _render_evaluation_results_tab() -> None:
     """Display RAGAS and offline deterministic evaluation reports in Developer / Admin View."""
     st.info(
-        "**Benchmarking Notice:** All evaluation scores below are measured on a small "
-        "**fictional** compliance and shipping dataset (`eval/eval_dataset.json`). "
-        "They are intended for local quality tracking and technical walkthroughs, not "
-        "production regulatory certification."
+        "**Benchmarking & Limitations Notice:** All evaluation scores below are measured on a "
+        "small **fictional maritime dairy cold-chain dataset** (`eval/eval_dataset.json`). "
+        "They are intended for local engineering checks and technical walkthroughs — they are "
+        "**not** proof of production performance or real-world regulatory/food-safety accuracy. "
+        "Any `N/A` (`null`) score indicates a metric failed to run and is never treated as `0.0` "
+        "or counted as a successful evaluation."
     )
 
     ragas_data = _load_eval_json("ragas_eval_latest.json")
@@ -421,18 +702,25 @@ def _render_evaluation_results_tab() -> None:
         is_real = bool(ragas_data.get("is_real_ragas_run", False))
         status = str(ragas_data.get("status", "unknown")).upper()
         badge = "REAL RAGAS RUN" if is_real else "NOT A REAL RAGAS RUN"
+        n_total = int(ragas_data.get("dataset_size", 0))
+        ctx_align = ragas_data.get("context_alignment") or {}
+        align_txt = (
+            f"{ctx_align.get('exact_aligned_questions', 0)}/{ctx_align.get('total_questions', n_total)} exact model contexts"
+            if ctx_align
+            else "n/a"
+        )
         st.caption(
             f"**Source:** `{badge}` | **Status:** `{status}` | "
             f"**Run Date (UTC):** `{ragas_data.get('run_timestamp_utc', 'n/a')}` | "
-            f"**Dataset Size:** `{ragas_data.get('dataset_size', 0)}` fictional grounded Q&A cases | "
+            f"**Dataset Size:** `{n_total}` fictional dairy Q&A cases | "
             f"**Model / Judge:** `{ragas_data.get('judge_model', 'n/a')}` | "
             f"**Embeddings:** `{ragas_data.get('embedding_provider', 'n/a')}` "
-            f"(`{ragas_data.get('embedding_dimension', 'n/a')}-d`)"
+            f"(`{ragas_data.get('embedding_dimension', 'n/a')}-d`) | "
+            f"**Context Alignment:** `{align_txt}`"
         )
 
         summary = ragas_data.get("summary") or {}
         valid_counts = ragas_data.get("valid_counts") or {}
-        n_total = int(ragas_data.get("dataset_size", 0))
 
         cols = st.columns(4)
         metric_specs = [
@@ -443,31 +731,58 @@ def _render_evaluation_results_tab() -> None:
         ]
         for col, (key, label) in zip(cols, metric_specs):
             val = summary.get(key)
-            val_str = f"{val:.3f}" if isinstance(val, (int, float)) else "N/A"
-            scored = valid_counts.get(key, 0)
-            col.metric(label, val_str, delta=f"{scored}/{n_total} scored", delta_color="off")
+            scored = int(valid_counts.get(key, 0))
+            val_str = (
+                f"{val:.3f} ({scored}/{n_total})"
+                if isinstance(val, (int, float))
+                else f"N/A ({scored}/{n_total})"
+            )
+            delta_txt = (
+                f"{scored}/{n_total} questions scored"
+                if scored == n_total and n_total > 0
+                else f"{n_total - scored} failed/missing (not counted as 0)"
+            )
+            col.metric(label, val_str, delta=delta_txt, delta_color="off")
 
         if ragas_data.get("embedding_note"):
             st.caption(ragas_data["embedding_note"])
+        if ctx_align.get("explanation"):
+            st.caption(f"**Retrieved context note:** {ctx_align['explanation']}")
 
         if ragas_data.get("errors"):
-            with st.expander(f"Run Warnings / Errors ({len(ragas_data['errors'])})", expanded=False):
+            with st.expander(
+                f"Recorded Metric / Run Errors ({len(ragas_data['errors'])})", expanded=True
+            ):
                 for err in ragas_data["errors"]:
-                    st.code(str(err))
+                    if isinstance(err, dict):
+                        st.error(
+                            f"**{err.get('question_id', '?')} / `{err.get('metric', '?')}`** — "
+                            f"`{err.get('error_type', 'Error')}`: {err.get('message', '')}"
+                        )
+                    else:
+                        st.code(str(err))
 
         per_q = ragas_data.get("per_question_results") or []
         if per_q:
             table_rows = []
             for row in per_q:
                 sc = row.get("scores") or {}
+                m_errs = row.get("metric_errors") or {}
+                err_summary = (
+                    "; ".join(f"{k}: {v.get('error_type', 'Error')}" for k, v in m_errs.items())
+                    if m_errs
+                    else "None"
+                )
                 table_rows.append(
                     {
                         "ID": row.get("id"),
-                        "Question": row.get("question", "")[:90],
+                        "Question": row.get("question", "")[:80],
+                        "Context Source": row.get("context_source", "n/a"),
                         "Context Precision": sc.get("context_precision"),
                         "Context Recall": sc.get("context_recall"),
                         "Faithfulness": sc.get("faithfulness"),
                         "Answer Relevance": sc.get("answer_relevancy"),
+                        "Errors": err_summary,
                     }
                 )
             st.dataframe(table_rows, use_container_width=True)
@@ -475,11 +790,19 @@ def _render_evaluation_results_tab() -> None:
             with st.expander("Per-Question Answers, References & Retrieved Contexts", expanded=False):
                 for row in per_q:
                     sc = row.get("scores") or {}
+                    m_errs = row.get("metric_errors") or {}
                     st.markdown(f"**{row.get('id')} — {row.get('question')}**")
                     st.caption(
+                        f"Context={row.get('context_source', 'n/a')} "
+                        f"({row.get('context_chunks_count', len(row.get('retrieved_contexts') or []))} chunks) | "
                         f"Precision={sc.get('context_precision')} | Recall={sc.get('context_recall')} | "
                         f"Faithfulness={sc.get('faithfulness')} | Relevance={sc.get('answer_relevancy')}"
                     )
+                    if m_errs:
+                        for mk, mv in m_errs.items():
+                            st.warning(
+                                f"Failed metric `{mk}`: {mv.get('error_type')}: {mv.get('message')}"
+                            )
                     st.markdown(f"- **Reference:** {row.get('reference_answer', '')}")
                     st.markdown(f"- **Generated:** {(row.get('generated_answer') or '')[:500]}")
                     st.divider()
@@ -517,7 +840,7 @@ def _render_evaluation_results_tab() -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="RouteWise AI — International Shipping Risk Assistant",
+        page_title="RouteWise AI — Maritime Dairy Cold-Chain Risk Assistant",
         page_icon="🚢",
         layout="wide",
     )
@@ -538,69 +861,96 @@ def main() -> None:
         st.session_state.conversation_id = None
     if "queued_prompt" not in st.session_state:
         st.session_state.queued_prompt = None
+    if "messages_owner" not in st.session_state:
+        st.session_state.messages_owner = None
+    if "user_active_conv" not in st.session_state:
+        st.session_state.user_active_conv = {}
+    if "auth_session" not in st.session_state:
+        st.session_state.auth_session = None
+    if "session_epoch" not in st.session_state:
+        st.session_state.session_epoch = 0
 
-    # Sidebar — clean user navigation + opt-in Developer / Admin View
+    # Enforce login gate before opening the chatbot
+    auth_sess = st.session_state.get("auth_session")
+    if not auth_sess or not auth_sess.get("token"):
+        login_slot = st.empty()
+        with login_slot.container():
+            _render_local_login_screen()
+        return
+
+    session_token: str = auth_sess["token"]
+    username: str = auth_sess["username"]
+    display_name: str = auth_sess.get("display_name", username)
+    tenant_id: str = auth_sess["tenant_id"]
+
+    # Guarantee visible chat state strictly matches the signed-in user
+    _ensure_authenticated_chat_state(tenant_id=tenant_id, username=username, token=session_token)
+
+    # Sidebar — signed-in account, logout/switch, conversations, opt-in Developer View
     with st.sidebar:
         st.header("RouteWise AI")
-        tenant_id = st.selectbox("Organization", list(TENANT_USERS.keys()), index=0)
-        user_id = st.selectbox("User", TENANT_USERS[tenant_id], index=0)
+        st.markdown(f"**Signed in:** `{username}`  \n{display_name}  \nOrg: `{tenant_id}`")
+        if st.button(
+            "Log Out / Switch User",
+            use_container_width=True,
+            key=f"logout_{tenant_id}_{username}",
+        ):
+            try:
+                _post_json("/api/v1/auth/logout", {}, token=session_token)
+            except Exception:
+                pass
+            _handle_unauthorized()
+            st.rerun()
+
+        st.caption(
+            "Local-development session auth only (not a complete production auth system)."
+        )
 
         st.divider()
         st.subheader("Conversations")
-        if st.button("New Conversation", use_container_width=True):
+        if st.button(
+            "New Conversation",
+            use_container_width=True,
+            key=f"new_conv_{tenant_id}_{username}",
+        ):
             st.session_state.conversation_id = None
             st.session_state.messages = []
+            st.session_state.queued_prompt = None
+            st.session_state.user_active_conv[(tenant_id, username)] = None
             st.rerun()
 
-        convs = (
-            _get_json("/api/v1/conversations", {"tenant_id": tenant_id, "user_id": user_id}) or []
-        )
+        convs = _get_json("/api/v1/conversations", token=session_token) or []
         if convs:
             options = {
                 f"{c['title'][:32]} ({c['message_count']} msgs)": c["conversation_id"]
                 for c in convs
             }
             selected_label = st.selectbox(
-                "Resume Conversation", ["(current)"] + list(options.keys())
+                "Resume Conversation",
+                ["(current)"] + list(options.keys()),
+                key=f"resume_select_{tenant_id}_{username}",
             )
             if selected_label != "(current)" and st.button(
-                "Load Conversation", use_container_width=True
+                "Load Conversation",
+                use_container_width=True,
+                key=f"load_conv_{tenant_id}_{username}",
             ):
                 target_id = options[selected_label]
-                detail = _get_json(
-                    f"/api/v1/conversations/{target_id}",
-                    {"tenant_id": tenant_id, "user_id": user_id},
-                )
-                if detail:
-                    st.session_state.conversation_id = detail["conversation_id"]
-                    st.session_state.messages = [
-                        {
-                            "role": m["role"],
-                            "content": m["content"],
-                            "meta": m.get("metadata") or {},
-                        }
-                        for m in detail.get("messages", [])
-                    ]
+                if _load_conversation_into_session(tenant_id, username, target_id, session_token):
                     st.rerun()
 
         st.divider()
         dev_mode = st.toggle("Developer / Admin View", value=False)
 
-        # Default transport settings for ordinary users
         use_streaming = True
         bypass_cache = False
         health = None
 
         if dev_mode:
-            health = _get_json("/health")
+            health = _get_json("/health", token=session_token)
             st.subheader("Developer Controls")
             use_streaming = st.toggle("SSE Streaming (/chat/stream)", value=True)
             bypass_cache = st.checkbox("Bypass semantic cache", value=False)
-
-            st.caption(
-                "Simplified local development auth (organization/user selector). "
-                "Production deployments should verify JWT/OIDC tokens."
-            )
 
             st.subheader("Cache Invalidation")
             inv_shp = st.text_input("Shipment ID", value="SHP-2026-1001")
@@ -608,7 +958,7 @@ def main() -> None:
                 code, res = _post_json(
                     f"/api/v1/shipments/{inv_shp.strip()}/invalidate-cache",
                     payload={},
-                    params={"tenant_id": tenant_id},
+                    token=session_token,
                 )
                 if code == 200:
                     st.success(res.get("message", "Invalidated."))
@@ -630,18 +980,20 @@ def main() -> None:
             else:
                 st.error(f"Backend unreachable at `{API_BASE_URL}`.")
 
-    # Main page header (clean, professional, concise sample-data disclosure)
+    # Main page header
     st.title("RouteWise AI")
     st.caption(
-        "International Shipping Risk Assistant — Note: Shipment records, compliance guides, "
-        "and weather/advisory feeds in this local environment use fictional sample data and "
-        "should not be treated as real-world shipping or legal advice."
+        "Maritime Dairy Cold-Chain Risk Assistant — Note: All sea-freight dairy shipments "
+        "(milk, cheese, yoghurt, butter), compliance SOPs, and weather/advisory feeds in this "
+        "local environment are fictional sample data and must not be treated as real regulatory "
+        "or legal advice."
     )
 
     if not dev_mode:
         _render_chat_panel(
             tenant_id=tenant_id,
-            user_id=user_id,
+            username=username,
+            session_token=session_token,
             use_streaming=use_streaming,
             bypass_cache=bypass_cache,
             dev_mode=False,
@@ -658,12 +1010,13 @@ def main() -> None:
 
         with tab_chat:
             st.caption(
-                f"Organization: `{tenant_id}` | User: `{user_id}` | "
+                f"Organization: `{tenant_id}` | Authenticated User: `{username}` | "
                 f"Conversation: `{st.session_state.conversation_id or 'new'}`"
             )
             _render_chat_panel(
                 tenant_id=tenant_id,
-                user_id=user_id,
+                username=username,
+                session_token=session_token,
                 use_streaming=use_streaming,
                 bypass_cache=bypass_cache,
                 dev_mode=True,
@@ -671,10 +1024,10 @@ def main() -> None:
 
         with tab_shipments:
             st.caption(
-                "Fictional sample shipment records scoped to the selected organization "
+                "Fictional sample dairy shipment records scoped to your authenticated organization "
                 "(accessed via a database-enforced read-only connection)."
             )
-            data = _get_json("/api/v1/shipments", {"tenant_id": tenant_id})
+            data = _get_json("/api/v1/shipments", token=session_token)
             if data and data.get("shipments"):
                 st.dataframe(data["shipments"], use_container_width=True)
             else:
@@ -687,7 +1040,7 @@ def main() -> None:
                 "(or logged to the Simulated Email Outbox below when `EMAIL_PROVIDER=simulated`)."
             )
 
-            sim_box = _get_json("/api/v1/reviews/simulated-emails", {"tenant_id": tenant_id})
+            sim_box = _get_json("/api/v1/reviews/simulated-emails", token=session_token)
             if sim_box and sim_box.get("emails"):
                 with st.expander(
                     f"Simulated Reviewer Email Outbox ({len(sim_box['emails'])})", expanded=False
@@ -703,7 +1056,7 @@ def main() -> None:
                         )
                         st.code(mail["body"], language="text")
 
-            reviews = _get_json("/api/v1/reviews", {"tenant_id": tenant_id}) or []
+            reviews = _get_json("/api/v1/reviews", token=session_token) or []
             if not reviews:
                 st.info("No flagged responses pending review for this organization.")
             for rev in reviews:
@@ -736,6 +1089,7 @@ def main() -> None:
                                     "reviewer_note": note,
                                 },
                                 params={"tenant_id": tenant_id},
+                                token=session_token,
                             )
                             if code == 200:
                                 st.success("Approved.")
@@ -751,6 +1105,7 @@ def main() -> None:
                                     "reviewer_note": note,
                                 },
                                 params={"tenant_id": tenant_id},
+                                token=session_token,
                             )
                             if code == 200:
                                 st.warning("Rejected.")

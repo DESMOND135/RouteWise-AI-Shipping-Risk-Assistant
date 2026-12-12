@@ -42,7 +42,7 @@ def test_chat_and_cache_hit_and_invalidation(api_client):
 
 def test_sse_streaming_endpoint(api_client):
     payload = {
-        "message": "What is the US CBP ISF 10+2 filing deadline?",
+        "message": "How do operations teams resolve a HOLD_VET_CERT_MISSING customs hold on Aged Gouda Cheese?",
         "tenant_id": "tenant-acme",
         "user_id": "alice-ops",
     }
@@ -54,7 +54,7 @@ def test_sse_streaming_endpoint(api_client):
     assert "event: tool_trace" in body
     assert "event: chunk" in body
     assert "event: complete" in body
-    assert "24 hours" in body
+    assert "Veterinary" in body or "veterinary" in body
 
 
 def test_conversation_list_and_resume_and_hitl_decision(api_client):
@@ -78,7 +78,7 @@ def test_conversation_list_and_resume_and_hitl_decision(api_client):
     assert len(detail["messages"]) == 2
     assert detail["agent_state"]["turn_count"] == 1
 
-    # HITL queue should have a pending review for high-value hazmat SHP-2026-1001
+    # HITL queue should have a pending review for milk cold-chain excursion + storm SHP-2026-1001
     reviews = api_client.get("/api/v1/reviews?tenant_id=tenant-acme").json()
     assert len(reviews) >= 1
     rev_id = reviews[0]["review_id"]
@@ -102,17 +102,17 @@ def test_conversation_list_and_resume_and_hitl_decision(api_client):
         json={
             "decision": "APPROVED",
             "approval_token": mail["approval_token"],
-            "reviewer_note": "Verified lashing & ICS2 filing.",
+            "reviewer_note": "Verified milk reefer temperature log & Rotterdam contingency.",
         },
     )
     assert decided.status_code == 200
     assert decided.json()["status"] == "APPROVED"
 
 
-def test_safe_400_on_invalid_tenant_identifier(api_client):
+def test_safe_400_on_invalid_conversation_identifier(api_client):
     resp = api_client.post(
         "/api/v1/chat",
-        json={"message": "Hello", "tenant_id": "bad;tenant!", "user_id": "alice-ops"},
+        json={"message": "Hello", "conversation_id": "bad;conv!"},
     )
     assert resp.status_code == 400
-    assert "Invalid tenant_id" in resp.json()["detail"]
+    assert "Invalid conversation_id" in resp.json()["detail"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from routewise.config import Settings
 @pytest.fixture()
 def test_settings(tmp_path: Path) -> Settings:
     return Settings(
+        app_env="local",
         storage_backend="sqlite",
         sqlite_db_path=str(tmp_path / "test_routewise.db"),
         vector_store_backend="local",
@@ -37,6 +39,9 @@ def test_settings(tmp_path: Path) -> Settings:
         reviewer_email="reviewer-test@example.invalid",
         email_provider="simulated",
         simulated_email_log_path=str(tmp_path / "simulated_emails.jsonl"),
+        local_auth_required=True,
+        local_creds_json_path=str(tmp_path / "local_dev_credentials.json"),
+        local_creds_txt_path=str(tmp_path / "LOCAL_DEV_TEST_CREDENTIALS.txt"),
     )
 
 
@@ -47,6 +52,19 @@ def container(test_settings: Settings) -> AppContainer:
 
 @pytest.fixture()
 def api_client(test_settings: Settings):
+    """FastAPI TestClient with real local-dev session auth enabled and default `user1` session."""
     app = create_app(settings=test_settings, auto_bootstrap=True)
     with TestClient(app) as client:
+        creds = json.loads(
+            Path(test_settings.local_creds_json_path).read_text(encoding="utf-8")
+        )
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            json={"username": "user1", "password": creds["user1"]},
+        )
+        assert login_resp.status_code == 200
+        token = login_resp.json()["session_token"]
+        # Attach default authenticated user1 session header (individual tests can override/clear)
+        client.headers.update({"Authorization": f"Bearer {token}"})
+        client.dev_passwords = creds  # type: ignore[attr-defined]
         yield client

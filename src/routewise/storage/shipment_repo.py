@@ -23,10 +23,13 @@ logger = get_logger("routewise.storage.shipment_repo")
 
 
 def _normalize_shipment(row: dict[str, Any]) -> dict[str, Any]:
+    cur_temp = row.get("current_temp_c")
     return {
         "shipment_id": row["shipment_id"],
         "tenant_id": row["tenant_id"],
         "owner_user_id": row["owner_user_id"],
+        "product_type": row.get("product_type") or "",
+        "quantity": row.get("quantity") or "",
         "origin_port": row["origin_port"],
         "origin_country": row["origin_country"],
         "destination_port": row["destination_port"],
@@ -36,6 +39,9 @@ def _normalize_shipment(row: dict[str, Any]) -> dict[str, Any]:
         "status": row["status"],
         "eta_utc": str(row["eta_utc"]),
         "cargo_description": row["cargo_description"],
+        "required_temp_c": row.get("required_temp_c") or "",
+        "current_temp_c": float(cur_temp) if cur_temp is not None else None,
+        "cold_chain_status": row.get("cold_chain_status") or "NOMINAL",
         "hs_code": row["hs_code"],
         "incoterms": row["incoterms"],
         "cargo_value_usd": float(row["cargo_value_usd"]),
@@ -54,40 +60,64 @@ class ShipmentRepository:
         self.db = db
 
     def seed_from_json(self, json_path: Path) -> int:
-        """Load clearly labelled fictional shipments using the read-write app connection."""
+        """Load clearly labelled fictional maritime dairy shipments using the read-write app connection."""
         raw = json.loads(json_path.read_text(encoding="utf-8"))
         records = raw.get("shipments", [])
         sql = """
         INSERT INTO shipments (
-            shipment_id, tenant_id, owner_user_id, origin_port, origin_country,
-            destination_port, destination_country, carrier, vessel_name, status,
-            eta_utc, cargo_description, hs_code, incoterms, cargo_value_usd,
-            is_hazmat, hazmat_class, customs_status, risk_notes
+            shipment_id, tenant_id, owner_user_id, product_type, quantity,
+            origin_port, origin_country, destination_port, destination_country,
+            carrier, vessel_name, status, eta_utc, cargo_description,
+            required_temp_c, current_temp_c, cold_chain_status,
+            hs_code, incoterms, cargo_value_usd, is_hazmat, hazmat_class,
+            customs_status, risk_notes
         ) VALUES (
             %s, %s, %s, %s, %s,
+            %s, %s, %s, %s,
             %s, %s, %s, %s, %s,
+            %s, %s, %s,
             %s, %s, %s, %s, %s,
-            %s, %s, %s, %s
+            %s, %s
         )
         ON CONFLICT (shipment_id) DO UPDATE SET
+            tenant_id = EXCLUDED.tenant_id,
+            owner_user_id = EXCLUDED.owner_user_id,
+            product_type = EXCLUDED.product_type,
+            quantity = EXCLUDED.quantity,
+            origin_port = EXCLUDED.origin_port,
+            origin_country = EXCLUDED.origin_country,
+            destination_port = EXCLUDED.destination_port,
+            destination_country = EXCLUDED.destination_country,
+            carrier = EXCLUDED.carrier,
+            vessel_name = EXCLUDED.vessel_name,
             status = EXCLUDED.status,
             eta_utc = EXCLUDED.eta_utc,
+            cargo_description = EXCLUDED.cargo_description,
+            required_temp_c = EXCLUDED.required_temp_c,
+            current_temp_c = EXCLUDED.current_temp_c,
+            cold_chain_status = EXCLUDED.cold_chain_status,
+            hs_code = EXCLUDED.hs_code,
+            incoterms = EXCLUDED.incoterms,
+            cargo_value_usd = EXCLUDED.cargo_value_usd,
+            is_hazmat = EXCLUDED.is_hazmat,
+            hazmat_class = EXCLUDED.hazmat_class,
             customs_status = EXCLUDED.customs_status,
-            risk_notes = EXCLUDED.risk_notes,
-            cargo_value_usd = EXCLUDED.cargo_value_usd
+            risk_notes = EXCLUDED.risk_notes
         """
         loaded = 0
         with self.db.write_connection() as conn:
             for item in records:
                 is_hazmat = (
-                    bool(item["is_hazmat"])
+                    bool(item.get("is_hazmat", False))
                     if self.db.backend == "postgresql"
-                    else int(bool(item["is_hazmat"]))
+                    else int(bool(item.get("is_hazmat", False)))
                 )
                 params = (
                     item["shipment_id"],
                     item["tenant_id"],
                     item["owner_user_id"],
+                    item.get("product_type", ""),
+                    item.get("quantity", ""),
                     item["origin_port"],
                     item["origin_country"],
                     item["destination_port"],
@@ -97,6 +127,9 @@ class ShipmentRepository:
                     item["status"],
                     item["eta_utc"],
                     item["cargo_description"],
+                    item.get("required_temp_c", ""),
+                    item.get("current_temp_c"),
+                    item.get("cold_chain_status", "NOMINAL"),
                     item["hs_code"],
                     item["incoterms"],
                     float(item["cargo_value_usd"]),
@@ -108,7 +141,7 @@ class ShipmentRepository:
                 self.db.execute_write(conn, sql, params)
                 loaded += 1
             conn.commit()
-        logger.info("Loaded %d fictional shipment records into %s", loaded, self.db.backend)
+        logger.info("Loaded %d fictional dairy shipment records into %s", loaded, self.db.backend)
         return loaded
 
     def get_by_id(self, tenant_id: str, shipment_id: str) -> dict[str, Any] | None:
@@ -126,6 +159,8 @@ class ShipmentRepository:
         tenant_id: str,
         status: str | None = None,
         port: str | None = None,
+        product: str | None = None,
+        cold_chain_alert_only: bool = False,
         hazmat_only: bool = False,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
@@ -141,6 +176,14 @@ class ShipmentRepository:
             clauses.append("(LOWER(origin_port) LIKE %s OR LOWER(destination_port) LIKE %s)")
             pattern = f"%{port.strip().lower()}%"
             params.extend([pattern, pattern])
+
+        if product:
+            clauses.append("(LOWER(product_type) LIKE %s OR LOWER(cargo_description) LIKE %s)")
+            prod_pattern = f"%{product.strip().lower()}%"
+            params.extend([prod_pattern, prod_pattern])
+
+        if cold_chain_alert_only:
+            clauses.append("UPPER(cold_chain_status) != 'NOMINAL'")
 
         if hazmat_only:
             clauses.append("is_hazmat = %s")

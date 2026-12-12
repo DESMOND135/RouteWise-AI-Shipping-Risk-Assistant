@@ -1,7 +1,8 @@
-"""Generate clearly labelled FICTIONAL PDF compliance documents for RouteWise AI.
+"""Generate clearly labelled FICTIONAL maritime dairy cold-chain PDF documents for RouteWise AI.
 
-These multi-page, text-based PDFs provide a realistic local RAG corpus without
-presenting sample content as real-world legal or regulatory shipping advice.
+These multi-page, text-based PDFs provide a realistic local RAG corpus for sea-freight
+dairy shipping (milk, cheese, yoghurt, butter) without presenting sample text as real-world
+legal, food-safety, or regulatory advice.
 
 Usage:
     python scripts/generate_sample_docs.py
@@ -16,170 +17,164 @@ from fpdf import FPDF
 DOCS_DIR = Path(__file__).resolve().parent.parent / "data" / "compliance_docs"
 
 DISCLAIMER = (
-    "DISCLAIMER: FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT FOR EDUCATIONAL AND "
-    "TESTING PURPOSES ONLY. DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE."
+    "DISCLAIMER: FICTIONAL SAMPLE DAIRY SHIPPING DOCUMENT FOR EDUCATIONAL AND "
+    "TESTING PURPOSES ONLY. NOT REAL REGULATORY, FOOD-SAFETY, OR LEGAL ADVICE."
 )
 
 SAMPLE_DOCUMENTS: list[dict] = [
     {
-        "filename": "FICTIONAL_EU_Customs_Lithium_Battery_Guide_2026.pdf",
-        "title": "Fictional EU Customs & Lithium-Ion Battery Import Guide (2026 Edition)",
+        "filename": "FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf",
+        "title": "Fictional Maritime Dairy Cold-Chain Storage & Monitoring SOP (2026)",
         "pages": [
             {
-                "heading": "Section 1: EU ICS2 Pre-Arrival Filing Requirements",
+                "heading": "Section 1: Fictional Sea-Freight Dairy Storage Temperature Bands",
                 "body": (
-                    "All maritime containerized shipments entering European Union ports such as "
-                    "Rotterdam, Hamburg, and Antwerp must submit an Entry Summary Declaration "
-                    "(ENS) through the Import Control System 2 (ICS2) at least 24 hours prior to "
-                    "vessel loading at the foreign port of departure. Filings must include a "
-                    "minimum 6-digit HS code, accurate cargo description (generic terms like "
-                    "'electronics' or 'parts' are rejected), buyer and seller EORI numbers, and "
-                    "full consignee address.\n\n"
-                    "Failure to file a complete ICS2 ENS before the 24-hour cutoff triggers an "
-                    "automatic Do Not Load (DNL) notice or a mandatory customs inspection hold "
-                    "upon arrival at Rotterdam or Antwerp."
+                    "All fictional RouteWise maritime dairy shipments transported in refrigerated "
+                    "(reefer) containers must maintain product-specific temperature ranges from "
+                    "stuffing at origin through final port discharge:\n"
+                    "1. Pasteurized Whole Milk (HS 0401.20.10): 0.0C to +4.0C chilled sea-tank or reefer.\n"
+                    "2. Greek Strained Yoghurt with live cultures (HS 0403.20.10): +1.0C to +4.0C.\n"
+                    "3. Aged Gouda Cheese (HS 0406.90.12): +2.0C to +6.0C with controlled humidity.\n"
+                    "4. Fresh Mozzarella Cheese in brine (HS 0406.10.20): +1.0C to +4.0C.\n"
+                    "5. Frozen Cultured or Unsalted Butter (HS 0405.10): -20.0C to -18.0C deep-freeze.\n"
+                    "6. UHT Whole Milk in aseptic cartons (HS 0401.20.90): +4.0C to +15.0C climate-controlled."
                 ),
             },
             {
-                "heading": "Section 2: Lithium-Ion Battery Packs (UN3480, Class 9) Rules",
+                "heading": "Section 2: Fictional Temperature Excursion & Spoilage Quarantine Rules",
                 "body": (
-                    "Standalone lithium-ion battery packs classified under UN3480 (HS 8507.60.00) "
-                    "fall under IMDG Class 9 Miscellaneous Dangerous Goods. For maritime freight "
-                    "into the EU, shippers must supply:\n"
-                    "1. A valid UN 38.3 Test Summary signed by the manufacturer or accredited lab.\n"
-                    "2. A completed Multimodal Dangerous Goods Form (DGD) declaring net battery "
-                    "weight, Watt-hour (Wh) rating, and Packing Instruction P903 compliance.\n"
-                    "3. Container placarding on all four sides with Class 9A lithium battery labels "
-                    "when gross hazmat weight exceeds 1,000 kg.\n"
-                    "4. State of Charge (SoC) must not exceed 30 percent for air transit; for "
-                    "ocean transit, RouteWise prototype policy recommends SoC at or below 50 percent "
-                    "and thermal-runaway insulated inner packaging."
+                    "Continuous IoT reefer probes record container supply-air and pulp temperatures "
+                    "at 15-minute intervals. Under this fictional SOP:\n"
+                    "1. Any chilled milk or yoghurt container exceeding +6.0C for more than 2 hours "
+                    "triggers a mandatory TEMP_EXCURSION_WARNING alert and arrival quarantine sampling.\n"
+                    "2. Any frozen butter shipment warming above -15.0C triggers a CRITICAL_TEMP_BREACH "
+                    "hold (HOLD_COLD_CHAIN_INSPECTION) to verify melt-refreeze texture degradation.\n"
+                    "3. Receivers must download the complete digital thermograph CSV log prior to "
+                    "breaking the container seal at Rotterdam, Hamburg, Antwerp, or New York."
                 ),
             },
             {
-                "heading": "Section 3: Cold-Chain & High-Value Cargo Arrival Controls",
+                "heading": "Section 3: Fictional Pre-Trip Inspection (PTI) & Reefer Calibration",
                 "body": (
-                    "Shipments valued above USD 250,000 entering EU customs territory require "
-                    "verification of commercial invoice valuation, Incoterms freight/insurance "
-                    "adjustments (for CIF and DDP), and proof of origin. Pharmaceutical reefers "
-                    "classified under HS 3004.90 must attach continuous 2-8C data-logger export "
-                    "records and GDP (Good Distribution Practice) compliance certificates if "
-                    "transit time exceeds 21 days due to Cape of Good Hope rerouting."
+                    "Before loading dairy cargo at Auckland, Rotterdam, Piraeus, Cork, or Antwerp, "
+                    "carriers must issue a Pre-Trip Inspection (PTI) calibration certificate within "
+                    "48 hours of gate-in, verify two independent calibrated temperature sensors, "
+                    "confirm fresh-air vent settings (closed for frozen butter and sealed yoghurt, "
+                    "humidity-vented for waxed cheese wheels), and log shore-power plug-in times."
                 ),
             },
         ],
     },
     {
-        "filename": "FICTIONAL_US_CBP_Import_Compliance_Handbook_2026.pdf",
-        "title": "Fictional US CBP Maritime Import Compliance Handbook (2026 Edition)",
+        "filename": "FICTIONAL_Dairy_Import_Health_Docs_Guide_2026.pdf",
+        "title": "Fictional Maritime Dairy Export & Import Documentation Guide (2026)",
         "pages": [
             {
-                "heading": "Section 1: Importer Security Filing (ISF 10+2) Rules",
+                "heading": "Section 1: Fictional Pre-Arrival Dairy Shipping Documents",
                 "body": (
-                    "For all ocean vessel cargo destined for United States ports (including Los "
-                    "Angeles, Long Beach, and New York), importers must transmit an Importer "
-                    "Security Filing (ISF 10+2) to US Customs and Border Protection (CBP) no "
-                    "later than 24 hours before the cargo is laden aboard the vessel at the "
-                    "foreign port. The 10 required importer data elements include Seller, Buyer, "
-                    "Importer of Record Number, Consignee Number, Manufacturer (or Supplier) name "
-                    "and street address, Ship-to Party, Country of Origin, Harmonized Tariff "
-                    "Schedule (HTS-US) 6-digit number, Container Stuffing Location, and Consolidator.\n\n"
-                    "Missing or inaccurate manufacturer addresses result in an immediate CBP "
-                    "HOLD_ISF_DISCREPANCY status and potential liquidated damages of USD 5,000 per "
-                    "violation up to USD 10,000 per shipment."
+                    "For fictional sea-freight dairy consignments entering destination ports such "
+                    "as Rotterdam, Hamburg, New York, or Los Angeles, shippers prepare a sample "
+                    "pre-arrival packet at least 24 hours before vessel loading:\n"
+                    "1. Electronic pre-arrival cargo manifest listing the 6-digit dairy HS code "
+                    "(0401 milk, 0403 yoghurt, 0405 butter, 0406 cheese) and exact net weight or liters.\n"
+                    "2. Fictional Veterinary / Sanitary Health Certificate referencing the dairy "
+                    "processing plant ID, pasteurization statement, and container seal number.\n"
+                    "3. Dairy Batch Lot Traceability Sheet and Commercial Invoice / Packing List."
                 ),
             },
             {
-                "heading": "Section 2: Resolving a CBP Customs Hold",
+                "heading": "Section 2: Fictional Resolving a Veterinary Certificate Customs Hold",
                 "body": (
-                    "When a shipment is placed on HOLD_ISF_DISCREPANCY at Los Angeles or Long Beach, "
-                    "the customs broker must:\n"
-                    "1. Submit an amended ISF transmission with the verified factory name and full "
-                    "physical street address (P.O. boxes are not accepted).\n"
-                    "2. Upload the commercial invoice, packing list, and Bill of Lading via ACE "
-                    "(Automated Commercial Environment) Document Image System (DIS).\n"
-                    "3. Confirm whether the cargo contains dual-use electronics (such as precision "
-                    "optical sensors under HS 9031.49.90) requiring an ECCN classification statement.\n"
-                    "Typical prototype clearance time after complete filing is 24 to 72 hours."
+                    "When a maritime cheese or milk shipment is placed on HOLD_VET_CERT_MISSING "
+                    "(for example, an Aged Gouda Cheese reefer arriving at the Port of New York), "
+                    "the fictional operations broker must:\n"
+                    "1. Submit an amended fictional Veterinary Health Certificate with the matching "
+                    "dairy plant approval ID and verified container seal number.\n"
+                    "2. Upload the commercial invoice, packing list, Bill of Lading, and continuous "
+                    "reefer shore-power temperature log confirming storage remained within +2.0C to +6.0C.\n"
+                    "3. Confirm continuous terminal shore-power connection while the reefer waits.\n"
+                    "Typical fictional release window after complete document submission is 24 to 48 hours."
                 ),
             },
             {
-                "heading": "Section 3: Hazardous Liquids Entering US East Coast Ports",
+                "heading": "Section 3: Fictional Cold-Chain Inspection Hold Release Steps",
                 "body": (
-                    "Flammable liquid shipments classified under Class 3 (e.g., UN1993 industrial "
-                    "solvents) arriving at the Port of New York / New Jersey require an IMDG "
-                    "Dangerous Goods Declaration, a Safety Data Sheet (SDS) listing closed-cup "
-                    "flash point in degrees Celsius, a 24-hour US emergency response telephone "
-                    "number (such as CHEMTREC), and Container Packing Certificate prior to terminal "
-                    "gate-in at the origin port."
+                    "When frozen butter or chilled dairy is placed on HOLD_COLD_CHAIN_INSPECTION "
+                    "after warming out of specification, releasing the shipment requires: "
+                    "(a) exporting the full voyage digital thermograph CSV log, "
+                    "(b) performing a fictional sensory and microbiological quality sample check, and "
+                    "(c) obtaining written sign-off from a qualified human cold-chain quality reviewer."
                 ),
             },
         ],
     },
     {
-        "filename": "FICTIONAL_Maritime_Hazardous_Materials_SOP_2026.pdf",
-        "title": "Fictional Maritime Hazardous Materials & Storm Routing SOP (2026)",
+        "filename": "FICTIONAL_Reefer_Failure_and_Storm_Contingency_SOP_2026.pdf",
+        "title": "Fictional Reefer Breakdown, Port Delay & Storm Contingency SOP (2026)",
         "pages": [
             {
-                "heading": "Section 1: IMDG Code Segregation and Documentation",
+                "heading": "Section 1: Fictional Reefer Compressor & Power Failure Protocol",
                 "body": (
-                    "Every dangerous goods booking must undergo pre-gate verification at least "
-                    "72 hours prior to vessel cut-off. Required documents are the Multimodal "
-                    "Dangerous Goods Declaration (DGD), Container Packing Certificate (CPC), "
-                    "Safety Data Sheet (SDS), and UN packaging certification marks. Class 3 "
-                    "flammable liquids (UN1993) must be segregated 'away from' Class 5.1 oxidizers "
-                    "and stowed away from heat sources or living quarters."
+                    "If a vessel reports a REEFER_COMPRESSOR_FAULT or reefer shore/ship power outage "
+                    "exceeding 3 hours on chilled milk or yoghurt cargo, operations teams must:\n"
+                    "1. Notify the carrier reefer engineering desk and cargo operations within 2 hours.\n"
+                    "2. Request immediate switchover to backup shipboard genset power or emergency "
+                    "compressor repair kit deployment.\n"
+                    "3. Arrange priority container transload into a spare calibrated reefer unit at "
+                    "the next available port if internal temperature rises above +8.0C."
                 ),
             },
             {
-                "heading": "Section 2: Severe Weather & Storm Corridor Escalation",
+                "heading": "Section 2: Fictional Severe Marine Weather & Storm Escalation",
                 "body": (
-                    "When a vessel carrying IMDG Class 3 or Class 9 dangerous goods approaches "
-                    "a port or sea corridor with gale-force winds above 40 knots or significant "
-                    "wave heights exceeding 5.0 meters (such as winter storms in the North Sea "
-                    "approaching Rotterdam or typhoons near Shanghai), operations teams must:\n"
-                    "1. Verify container lashing and under-deck stowage confirmation with the carrier.\n"
-                    "2. Notify the destination port hazmat coordinator if ETA shifts by more than 24 hours.\n"
-                    "3. Escalate any combined Hazmat + Severe Weather + High-Value (> USD 250,000) "
-                    "shipment to a senior human risk reviewer before authorizing route changes or "
-                    "expedited transshipment."
+                    "When a vessel carrying chilled dairy reefers approaches a port corridor with "
+                    "gale-force winds above 40 knots or wave heights exceeding 5.0 meters (such as "
+                    "North Sea winter gales near Rotterdam or high gusts in the Elbe estuary near "
+                    "Hamburg), operations teams must:\n"
+                    "1. Verify deck reefer power-cable lashing and surge protection with the carrier.\n"
+                    "2. Alert the destination port cold-storage coordinator if ETA shifts by more than 24 hours.\n"
+                    "3. Escalate any combined Cold-Chain Excursion + Severe Weather + High-Value "
+                    "(>= USD 250,000) dairy shipment to a senior human risk reviewer before authorizing "
+                    "port diversion or expedited discharge."
                 ),
             },
             {
-                "heading": "Section 3: Emergency Contact & Incident Reporting",
+                "heading": "Section 3: Fictional Remaining Shelf-Life Buffer & Spoilage Action",
                 "body": (
-                    "Prototype incident drills require notifying the carrier desk within 2 hours "
-                    "of any container seal breach, thermal anomaly in lithium battery containers, "
-                    "or reefer power outage exceeding 4 hours. Never include personal credit card "
-                    "numbers, personal SSNs, or API secrets in incident tickets."
+                    "Chilled pasteurized milk and Greek strained yoghurt have short commercial "
+                    "shelf lives. Under this fictional policy, if vessel delays or port congestion "
+                    "leave fewer than 10 days of remaining shelf life upon arrival, the shipment "
+                    "must be flagged for priority customs discharge or diversion to local cold storage, "
+                    "and final disposition requires human quality review."
                 ),
             },
         ],
     },
     {
-        "filename": "FICTIONAL_Sanctions_and_DualUse_Screening_Policy_2026.pdf",
-        "title": "Fictional Export Control, Sanctions & Dual-Use Screening Policy (2026)",
+        "filename": "FICTIONAL_Dairy_Quality_and_Human_Review_Policy_2026.pdf",
+        "title": "Fictional Dairy Cold-Chain Escalation & Human Review Policy (2026)",
         "pages": [
             {
-                "heading": "Section 1: Restricted Party and End-Use Screening",
+                "heading": "Section 1: Fictional Mandatory Human-in-the-Loop Escalation Triggers",
                 "body": (
-                    "All international shipments must screen shipper, consignee, notify party, "
-                    "and ultimate end-user against applicable sanctions and denied-party lists "
-                    "prior to booking confirmation and again prior to customs release. Any "
-                    "potential match or incomplete end-user identity places the shipment on "
-                    "HOLD_DUAL_USE_REVIEW and requires mandatory human compliance sign-off."
+                    "Automated AI assistants may summarize fictional shipment records, marine weather, "
+                    "and cold-chain SOP clauses, but MUST route operational recommendations to a human "
+                    "reviewer whenever any of the following apply:\n"
+                    "1. Active cold-chain anomaly (TEMP_EXCURSION_WARNING, REEFER_COMPRESSOR_FAULT, "
+                    "or CRITICAL_TEMP_BREACH).\n"
+                    "2. Active customs, veterinary, or cold-chain inspection hold.\n"
+                    "3. High-value dairy consignment valued at or above USD 250,000.\n"
+                    "4. Insufficient evidence in the retrieved sample compliance documents."
                 ),
             },
             {
-                "heading": "Section 2: Dual-Use High-Technology Goods",
+                "heading": "Section 2: Fictional Traceability & Safe Notification Hygiene",
                 "body": (
-                    "Precision optical sensors (HS 9031.49.90), semiconductor lithography mirrors "
-                    "(HS 9001.90.00), and advanced industrial robotics may be subject to EU Dual-Use "
-                    "Regulation or US Export Administration Regulations (EAR). Shippers must provide "
-                    "an End-User Certificate (EUC), Export Control Classification Number (ECCN), "
-                    "and confirm whether an export license or license exception applies. Automated "
-                    "AI assistants may summarize policy clauses but MUST route final release "
-                    "decisions on dual-use holds to a qualified human trade compliance officer."
+                    "In this fictional workflow, batch lot IDs and digital temperature logs are "
+                    "archived for 12 months. Reviewer notification emails must include only the "
+                    "unique review ID, sanitized escalation reason, and protected review link. "
+                    "Never include personal emails, SSNs, passwords, API keys, or confidential "
+                    "shipment valuation figures inside notification emails or incident logs."
                 ),
             },
         ],
@@ -193,30 +188,25 @@ def _create_pdf(doc_spec: dict, output_dir: Path) -> Path:
 
     for idx, page in enumerate(doc_spec["pages"], start=1):
         pdf.add_page()
-        # Banner disclaimer
         pdf.set_font("Helvetica", "B", 8)
         pdf.set_text_color(160, 40, 40)
         pdf.multi_cell(0, 5, DISCLAIMER)
         pdf.ln(2)
 
-        # Document title on page 1
         pdf.set_text_color(20, 40, 80)
         if idx == 1:
             pdf.set_font("Helvetica", "B", 15)
             pdf.multi_cell(0, 8, doc_spec["title"])
             pdf.ln(3)
 
-        # Section heading
         pdf.set_font("Helvetica", "B", 12)
         pdf.set_text_color(0, 0, 0)
         pdf.multi_cell(0, 7, page["heading"])
         pdf.ln(2)
 
-        # Body text
         pdf.set_font("Helvetica", "", 10.5)
         pdf.multi_cell(0, 6, page["body"])
 
-        # Footer metadata (disable auto page break temporarily so footer stays on same page)
         pdf.set_auto_page_break(auto=False)
         pdf.set_y(-15)
         pdf.set_font("Helvetica", "I", 8)
@@ -224,7 +214,7 @@ def _create_pdf(doc_spec: dict, output_dir: Path) -> Path:
         pdf.cell(
             0,
             6,
-            f"{doc_spec['filename']} - Page {idx} of {len(doc_spec['pages'])} (Fictional Prototype Document)",
+            f"{doc_spec['filename']} - Page {idx} of {len(doc_spec['pages'])} (Fictional Sample Document)",
             align="C",
         )
         pdf.set_auto_page_break(auto=True, margin=20)
@@ -237,6 +227,11 @@ def _create_pdf(doc_spec: dict, output_dir: Path) -> Path:
 def generate_all_sample_docs(output_dir: Path | None = None) -> list[Path]:
     target_dir = output_dir or DOCS_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale PDFs from earlier non-dairy schemas so only current fictional dairy docs exist
+    expected_names = {spec["filename"] for spec in SAMPLE_DOCUMENTS}
+    for existing_pdf in target_dir.glob("*.pdf"):
+        if existing_pdf.name not in expected_names:
+            existing_pdf.unlink(missing_ok=True)
     generated: list[Path] = []
     for spec in SAMPLE_DOCUMENTS:
         generated.append(_create_pdf(spec, target_dir))
@@ -246,4 +241,4 @@ def generate_all_sample_docs(output_dir: Path | None = None) -> list[Path]:
 if __name__ == "__main__":
     paths = generate_all_sample_docs()
     for p in paths:
-        print(f"Generated fictional compliance PDF: {p}")
+        print(f"Generated fictional dairy compliance PDF: {p}")

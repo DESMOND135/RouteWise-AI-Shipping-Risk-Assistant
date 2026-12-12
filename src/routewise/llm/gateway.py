@@ -47,19 +47,24 @@ class _ShipmentArgs(BaseModel):
         default=None, description="IN_TRANSIT, CUSTOMS_HOLD, DELAYED, BOOKED, or DELIVERED"
     )
     port: str | None = Field(default=None, description="Origin or destination port name")
-    hazmat_only: bool = Field(default=False, description="True to filter hazardous cargo only")
+    product: str | None = Field(
+        default=None, description="Dairy product filter e.g. milk, cheese, yoghurt, butter"
+    )
+    cold_chain_alert_only: bool = Field(
+        default=False, description="True to filter dairy shipments with temperature/reefer alerts"
+    )
 
 
 class _ComplianceArgs(BaseModel):
-    query: str = Field(..., description="Compliance or customs policy question")
+    query: str = Field(..., description="Fictional dairy cold-chain, temperature, or import docs query")
 
 
 class _WeatherArgs(BaseModel):
-    location: str = Field(..., description="Port or sea corridor name e.g. Rotterdam")
+    location: str = Field(..., description="Port or sea corridor name e.g. Rotterdam, Hamburg, New York")
 
 
 class _WebSearchArgs(BaseModel):
-    query: str = Field(..., description="Maritime news, congestion, canal, or tariff query")
+    query: str = Field(..., description="Maritime reefer congestion, port delay, or corridor advisory query")
 
 
 @tool("shipment_tool", args_schema=_ShipmentArgs)
@@ -67,15 +72,16 @@ def _planner_shipment_tool(
     shipment_id: str | None = None,
     status: str | None = None,
     port: str | None = None,
-    hazmat_only: bool = False,
+    product: str | None = None,
+    cold_chain_alert_only: bool = False,
 ) -> str:
-    """Look up tenant-scoped fictional shipment records (read-only)."""
+    """Look up tenant-scoped fictional sea-freight dairy shipment records (read-only)."""
     return ""
 
 
 @tool("compliance_rag_tool", args_schema=_ComplianceArgs)
 def _planner_compliance_tool(query: str) -> str:
-    """Search sample compliance PDFs for EU ICS2, UN3480, US CBP ISF, IMDG hazmat, or dual-use rules."""
+    """Search fictional maritime dairy cold-chain SOPs, temperature bands, veterinary cert holds, and reefer failure guides."""
     return ""
 
 
@@ -181,10 +187,12 @@ class LLMGateway:
         callers can distinguish intentional no-tool decisions from failures.
         """
         system_prompt = (
-            "You are the RouteWise AI shipping risk orchestrator. "
+            "You are the RouteWise AI maritime dairy cold-chain shipping risk orchestrator. "
             "Call all tools needed (up to 4 in parallel in one turn) to answer questions about "
-            "shipments, compliance rules/requirements, port weather, or maritime advisories. "
-            "If the user asks about compliance, customs, holds, or documentation, include compliance_rag_tool. "
+            "fictional sea-freight dairy shipments (milk, cheese, yoghurt, butter), cold-chain "
+            "storage temperature & compliance SOPs, port weather, or maritime reefer advisories. "
+            "If the user asks about cold-chain temperature rules, excursions, reefer failure, "
+            "veterinary/customs holds, or documentation, include compliance_rag_tool. "
             "If the message is just a greeting, small talk, or thank-you that needs no tools, "
             "do NOT call any tools."
         )
@@ -218,10 +226,10 @@ class LLMGateway:
         and `None` only when parsing fails.
         """
         system_prompt = (
-            "You are the RouteWise AI single orchestrator planner. "
+            "You are the RouteWise AI single orchestrator planner for maritime dairy cold-chain shipping. "
             "Select which tools are needed to answer the user's message. "
             "Available tools:\n"
-            "1. shipment_tool: args {shipment_id?: str, status?: str, port?: str, hazmat_only?: bool}\n"
+            "1. shipment_tool: args {shipment_id?: str, status?: str, port?: str, product?: str, cold_chain_alert_only?: bool}\n"
             "2. compliance_rag_tool: args {query: str}\n"
             "3. weather_tool: args {location: str}\n"
             "4. web_search_tool: args {query: str}\n"
@@ -293,20 +301,23 @@ class LLMGateway:
     ) -> list[Any]:
         if not tool_context.strip():
             system_prompt = (
-                "You are RouteWise AI, a helpful international shipping risk assistant. "
+                "You are RouteWise AI, a helpful maritime dairy cold-chain shipping risk assistant. "
                 "Respond naturally, concisely, and politely to the user's conversational message. "
-                "Briefly mention that you can help with shipment tracking, compliance documents, "
-                "port weather, and maritime advisories if helpful. Do not mention internal tools."
+                "Briefly mention that you can help with fictional sea-freight dairy shipments "
+                "(milk, cheese, yoghurt, butter), cold-chain SOPs, port weather, and maritime "
+                "advisories if helpful. Do not mention internal tools."
             )
             return [SystemMessage(content=system_prompt), HumanMessage(content=question)]
 
         trimmed_context = tool_context[:_MAX_SYNTHESIS_CONTEXT_CHARS]
         system_prompt = (
-            "You are RouteWise AI, an international shipping risk assistant. "
+            "You are RouteWise AI, a maritime dairy cold-chain shipping risk assistant. "
             "Ground your answer ONLY in the retrieved tool outputs provided below. "
+            "Highlight product type, quantity, required vs. current temperature, cold-chain "
+            "status, ETA, and potential risks (excursions, delays, reefer failure) when present. "
             "Cite compliance documents explicitly as [DocumentName.pdf, p. X]. "
-            "Clearly note when sample/fictional shipment records, fictional compliance guides, "
-            "or simulated weather/web advisories are referenced. "
+            "Clearly note that all sample dairy shipment records, compliance SOPs, and simulated "
+            "weather/web feeds are fictional and not real regulatory or legal advice. "
             "If the retrieved compliance documents do not contain enough information, state that clearly."
         )
         user_prompt = (

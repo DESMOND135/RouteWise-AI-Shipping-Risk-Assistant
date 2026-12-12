@@ -14,43 +14,44 @@ from routewise.config import Settings
 
 MOCK_MARITIME_NEWS: list[dict[str, str]] = [
     {
-        "title": "[MOCK WEB ADVISORY] North Sea & Rotterdam Terminal Winter Weather Bulletin",
-        "url": "https://example.invalid/mock-maritime-news/rotterdam-winter-2026",
+        "title": "[MOCK WEB ADVISORY] North Sea & Rotterdam Reefer Terminal Winter Gale Bulletin",
+        "url": "https://example.invalid/mock-maritime-news/rotterdam-dairy-reefer-2026",
         "snippet": (
-            "Fictional advisory: Port of Rotterdam container terminals report 24-hour "
-            "berthing congestion due to North Sea winter gales; carriers advise checking "
-            "Class 9 hazmat container lashing and ICS2 pre-arrival clearance."
+            "Fictional advisory: Port of Rotterdam reefer terminals report 24-hour berthing "
+            "congestion due to North Sea winter gales; carriers advise checking chilled milk "
+            "and cheese reefer power cables and pre-arrival veterinary documentation."
         ),
-        "keywords": "rotterdam north sea storm wind congestion port strike delay",
+        "keywords": "rotterdam north sea storm wind congestion reefer milk cheese dairy delay",
     },
     {
-        "title": "[MOCK WEB ADVISORY] Red Sea & Cape of Good Hope Transit Time Update",
-        "url": "https://example.invalid/mock-maritime-news/red-sea-cape-rerouting-2026",
+        "title": "[MOCK WEB ADVISORY] Mediterranean to Northern Europe Reefer Congestion & Hamburg Delays",
+        "url": "https://example.invalid/mock-maritime-news/hamburg-reefer-congestion-2026",
         "snippet": (
-            "Fictional advisory: Major Asia-Europe container lines continue routing via the "
-            "Cape of Good Hope, adding 8 to 11 transit days for Mumbai-Hamburg and "
-            "Shanghai-Rotterdam sailings and raising cold-chain reefer monitoring requirements."
+            "Fictional advisory: Vessels sailing from Piraeus and Genoa to Hamburg and Antwerp "
+            "face 3 to 5 day reefer plug queues due to Elbe estuary wind restrictions, raising "
+            "shelf-life and compressor failure risks for chilled yoghurt and dairy cargoes."
         ),
-        "keywords": "red sea suez cape good hope reroute hamburg mumbai delay asia europe disruption",
+        "keywords": "hamburg piraeus elbe congestion yoghurt yogurt reefer delay disruption compressor shelf life",
     },
     {
-        "title": "[MOCK WEB ADVISORY] US West Coast Port & CBP ISF Enforcement Notice",
-        "url": "https://example.invalid/mock-maritime-news/us-cbp-isf-2026",
+        "title": "[MOCK WEB ADVISORY] US East Coast Dairy Import & Reefer Shore-Power Notice",
+        "url": "https://example.invalid/mock-maritime-news/new-york-dairy-reefer-2026",
         "snippet": (
-            "Fictional advisory: US CBP at Los Angeles and Long Beach has stepped up "
-            "automated audits on ISF 10+2 manufacturer addresses and dual-use electronics "
-            "shipments originating from Shenzhen and East Asia."
+            "Fictional advisory: Port of New York / New Jersey reefer yards report elevated "
+            "inspection queues on chilled European cheese consignments missing veterinary "
+            "certificate seal numbers; verify shore-power plugs during holds."
         ),
-        "keywords": "los angeles long beach cbp isf tariff strike shenzhen customs hold news",
+        "keywords": "new york cheese gouda veterinary customs hold shore power reefer dairy news",
     },
     {
-        "title": "[MOCK WEB ADVISORY] Panama Canal Draft & Slot Allocation Outlook",
-        "url": "https://example.invalid/mock-maritime-news/panama-canal-2026",
+        "title": "[MOCK WEB ADVISORY] Red Sea & Cape of Good Hope Cold-Chain Transit Time Update",
+        "url": "https://example.invalid/mock-maritime-news/red-sea-dairy-cold-chain-2026",
         "snippet": (
-            "Fictional advisory: Gatun Lake water levels have stabilized; daily Neopanamax "
-            "transit slots remain under reservation management with minimal queue times."
+            "Fictional advisory: Long-haul Oceania-to-Europe and Europe-to-Asia dairy reefer "
+            "sailings rerouted around the Cape of Good Hope face 8 to 11 extra transit days, "
+            "requiring continuous digital thermograph monitoring for butter and milk containers."
         ),
-        "keywords": "panama canal draft drought new york east coast transit advisory",
+        "keywords": "red sea suez cape good hope reroute auckland cork singapore butter milk transit advisory",
     },
 ]
 

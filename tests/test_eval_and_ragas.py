@@ -9,16 +9,65 @@ from pathlib import Path
 import pytest
 
 from eval.run_eval import run_evaluation
-from eval.run_ragas import RouteWiseLangChainEmbeddings, _clean_score, run_ragas_evaluation
+from eval.run_ragas import (
+    RouteWiseLangChainEmbeddings,
+    _aggregate_ragas_results,
+    _clean_score,
+    run_ragas_evaluation,
+)
 from routewise.rag.embeddings import HashingEmbedder
+
+
+def test_ragas_aggregation_records_errors_and_never_treats_null_as_zero():
+    raw_records = [
+        {"id": "rag-01", "question": "Q1"},
+        {"id": "rag-02", "question": "Q2"},
+    ]
+    per_q_scores = [
+        {
+            "context_precision": 1.0,
+            "context_recall": 1.0,
+            "faithfulness": None,
+            "answer_relevancy": 0.6,
+        },
+        {
+            "context_precision": 1.0,
+            "context_recall": 1.0,
+            "faithfulness": 0.9,
+            "answer_relevancy": 0.8,
+        },
+    ]
+    per_q_errors = [
+        {
+            "faithfulness": {
+                "error_type": "LLMDidNotFinishException",
+                "message": "Judge hit max_tokens before emitting structured JSON.",
+            }
+        },
+        {},
+    ]
+    per_q, summary, valid_counts, failed_counts, all_errors, status = _aggregate_ragas_results(
+        raw_records, per_q_scores, per_q_errors, generation_errors=[]
+    )
+    assert status == "partial"
+    # Null faithfulness is NOT averaged as 0.0 -> mean of [0.9] is 0.9 with 1/2 scored!
+    assert summary["faithfulness"] == 0.9
+    assert valid_counts["faithfulness"] == 1
+    assert failed_counts["faithfulness"] == 1
+    assert per_q[0]["scores"]["faithfulness"] is None
+    assert "faithfulness" in per_q[0]["metric_errors"]
+    assert len(all_errors) == 1
+    assert all_errors[0]["question_id"] == "rag-01"
+    assert all_errors[0]["metric"] == "faithfulness"
+    assert all_errors[0]["error_type"] == "LLMDidNotFinishException"
 
 
 def test_ragas_langchain_embeddings_adapter_uses_zero_download_local_embedder():
     embedder = HashingEmbedder(dimension=384)
     adapter = RouteWiseLangChainEmbeddings(embedder)
 
-    q_vec = adapter.embed_query("UN3480 lithium battery requirements")
-    doc_vecs = adapter.embed_documents(["UN 38.3 test summary", "ISF 10+2 filing"])
+    q_vec = adapter.embed_query("pasteurized milk sea freight cold-chain temperature")
+    doc_vecs = adapter.embed_documents(["0.0C to +4.0C chilled reefer", "HOLD_VET_CERT_MISSING"])
     assert len(q_vec) == 384
     assert len(doc_vecs) == 2
     assert len(doc_vecs[0]) == 384

@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS shipments (
     shipment_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     owner_user_id TEXT NOT NULL,
+    product_type TEXT NOT NULL DEFAULT '',
+    quantity TEXT NOT NULL DEFAULT '',
     origin_port TEXT NOT NULL,
     origin_country TEXT NOT NULL,
     destination_port TEXT NOT NULL,
@@ -37,6 +39,9 @@ CREATE TABLE IF NOT EXISTS shipments (
     status TEXT NOT NULL,
     eta_utc TEXT NOT NULL,
     cargo_description TEXT NOT NULL,
+    required_temp_c TEXT NOT NULL DEFAULT '',
+    current_temp_c REAL,
+    cold_chain_status TEXT NOT NULL DEFAULT 'NOMINAL',
     hs_code TEXT NOT NULL,
     incoterms TEXT NOT NULL,
     cargo_value_usd REAL NOT NULL,
@@ -95,6 +100,25 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS local_users (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS local_sessions (
+    session_token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES local_users(username) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_local_sessions_user ON local_sessions (username, revoked);
 """
 
 
@@ -138,6 +162,20 @@ class DatabaseManager:
                         conn.execute(
                             f"ALTER TABLE hitl_review_queue ADD COLUMN {col_name} {col_def}"
                         )
+
+                # Ensure dairy cold-chain columns exist on pre-existing local SQLite databases
+                shp_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(shipments)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("product_type", "TEXT NOT NULL DEFAULT ''"),
+                    ("quantity", "TEXT NOT NULL DEFAULT ''"),
+                    ("required_temp_c", "TEXT NOT NULL DEFAULT ''"),
+                    ("current_temp_c", "REAL"),
+                    ("cold_chain_status", "TEXT NOT NULL DEFAULT 'NOMINAL'"),
+                ):
+                    if col_name not in shp_cols:
+                        conn.execute(f"ALTER TABLE shipments ADD COLUMN {col_name} {col_def}")
                 conn.commit()
             logger.info("Initialized SQLite schema at %s", self.sqlite_path)
         else:

@@ -1,0 +1,68 @@
+name: RouteWise AI — Manual RAGAS Evaluation (Requires GROQ_API_KEY)
+
+on:
+  workflow_dispatch:
+    inputs:
+      delay_seconds:
+        description: "Seconds to pause between Groq free-tier calls"
+        required: false
+        default: "3.5"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ragas-eval:
+    name: RAGAS LLM-as-a-Judge Evaluation (Groq Secret)
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: local
+      STORAGE_BACKEND: sqlite
+      VECTOR_STORE_BACKEND: local
+      CACHE_BACKEND: memory
+      EMBEDDING_PROVIDER: hashing
+      LLM_PROVIDER: groq
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GROQ_MODEL: ${{ vars.GROQ_MODEL || 'openai/gpt-oss-120b' }}
+      WEATHER_PROVIDER: mock
+      WEB_SEARCH_PROVIDER: mock
+      EMAIL_PROVIDER: simulated
+      LANGSMITH_TRACING: "false"
+
+    steps:
+      - name: Verify GROQ_API_KEY secret is configured
+        run: |
+          if [ -z "$GROQ_API_KEY" ]; then
+            echo "::error::GROQ_API_KEY secret is not configured. Add it under Settings -> Secrets and variables -> Actions before triggering this workflow."
+            exit 1
+          fi
+          echo "GROQ_API_KEY secret detected (value masked)."
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate fictional dairy compliance PDFs
+        run: python scripts/generate_sample_docs.py
+
+      - name: Run real RAGAS evaluation against Groq
+        run: python -m eval.run_ragas --delay-seconds "${{ inputs.delay_seconds || '3.5' }}"
+
+      - name: Upload RAGAS evaluation report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: routewise-ragas-eval-report
+          path: eval/results/ragas_eval_latest.json
+          retention-days: 30

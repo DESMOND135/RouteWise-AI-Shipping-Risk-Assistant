@@ -117,6 +117,20 @@ class Settings(BaseSettings):
     frontend_base_url: str = "http://127.0.0.1:8501"
     simulated_email_log_path: str = ".routewise_local/simulated_emails.jsonl"
 
+    # Local-development demonstration authentication & server-side sessions (NOT production auth)
+    local_auth_required: bool = True
+    local_session_ttl_hours: int = Field(default=12, ge=1, le=168)
+    local_creds_json_path: str = ".routewise_local/local_dev_credentials.json"
+    local_creds_txt_path: str = ".routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt"
+
+    def resolved_local_creds_json_path(self) -> Path:
+        p = Path(self.local_creds_json_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    def resolved_local_creds_txt_path(self) -> Path:
+        p = Path(self.local_creds_txt_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
     def resolved_simulated_email_path(self) -> Path:
         p = Path(self.simulated_email_log_path)
         return p if p.is_absolute() else PROJECT_ROOT / p

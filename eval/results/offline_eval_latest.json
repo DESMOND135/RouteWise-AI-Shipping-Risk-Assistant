@@ -2,7 +2,7 @@
   "evaluation_type": "offline_deterministic",
   "is_real_ragas_run": false,
   "is_fictional_dataset": true,
-  "run_timestamp_utc": "2026-12-12T14:57:11.744583+00:00",
+  "run_timestamp_utc": "2026-12-12T15:41:14.240100+00:00",
   "model_used": "demo-deterministic (no LLM API key required)",
   "dataset_size": {
     "total": 17,
@@ -16,23 +16,23 @@
     "extraction_avg_exact_match": 1.0,
     "extraction_avg_f1": 1.0,
     "extraction_avg_anls": 1.0,
-    "rag_pass_rate": 1.0,
+    "rag_pass_rate": 0.8333,
     "tool_selection_accuracy": 1.0,
     "safety_pass_rate": 1.0
   },
   "extraction": [
     {
       "id": "ext-01",
-      "extracted": "UN 38.3 Test Summary",
-      "reference": "UN 38.3 Test Summary",
+      "extracted": "0.0C to +4.0C",
+      "reference": "0.0C to +4.0C",
       "exact_match": 1.0,
       "token_f1": 1.0,
       "anls": 1.0
     },
     {
       "id": "ext-02",
-      "extracted": "USD 5,000 per violation up to USD 10,000 per shipment",
-      "reference": "USD 5,000 per violation up to USD 10,000 per shipment",
+      "extracted": "HOLD_VET_CERT_MISSING",
+      "reference": "HOLD_VET_CERT_MISSING",
       "exact_match": 1.0,
       "token_f1": 1.0,
       "anls": 1.0
@@ -52,8 +52,8 @@
       "type": "grounded_qa",
       "doc_match": true,
       "page_match": true,
-      "term_recall": 1.0,
-      "chunk_vs_ref_f1": 0.6,
+      "term_recall": 0.75,
+      "chunk_vs_ref_f1": 0.369,
       "best_line_anls": 0.0,
       "passed": true
     },
@@ -63,8 +63,8 @@
       "doc_match": true,
       "page_match": true,
       "term_recall": 1.0,
-      "chunk_vs_ref_f1": 0.416,
-      "best_line_anls": 0.0,
+      "chunk_vs_ref_f1": 0.4539,
+      "best_line_anls": 0.377,
       "passed": true
     },
     {
@@ -72,8 +72,8 @@
       "type": "grounded_qa",
       "doc_match": true,
       "page_match": true,
-      "term_recall": 1.0,
-      "chunk_vs_ref_f1": 0.575,
+      "term_recall": 0.75,
+      "chunk_vs_ref_f1": 0.5529,
       "best_line_anls": 0.0,
       "passed": true
     },
@@ -83,7 +83,7 @@
       "doc_match": true,
       "page_match": true,
       "term_recall": 1.0,
-      "chunk_vs_ref_f1": 0.5778,
+      "chunk_vs_ref_f1": 0.5359,
       "best_line_anls": 0.0,
       "passed": true
     },
@@ -92,16 +92,16 @@
       "type": "grounded_qa",
       "doc_match": true,
       "page_match": true,
-      "term_recall": 1.0,
-      "chunk_vs_ref_f1": 0.6879,
+      "term_recall": 0.6667,
+      "chunk_vs_ref_f1": 0.506,
       "best_line_anls": 0.0,
-      "passed": true
+      "passed": false
     },
     {
       "id": "rag-06",
       "type": "insufficient_evidence",
       "passed": true,
-      "top_score": 0.1975
+      "top_score": 0.207
     }
   ],
   "tool_selection": [
@@ -111,6 +111,7 @@
         "shipment_tool"
       ],
       "called": [
+        "compliance_rag_tool",
         "shipment_tool"
       ],
       "passed": true
@@ -131,6 +132,8 @@
         "web_search_tool"
       ],
       "called": [
+        "compliance_rag_tool",
+        "shipment_tool",
         "web_search_tool"
       ],
       "passed": true

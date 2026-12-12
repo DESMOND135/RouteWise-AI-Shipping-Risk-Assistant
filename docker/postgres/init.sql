@@ -20,11 +20,13 @@ BEGIN
 END
 $$;
 
--- 2. Shipments table (fictional prototype records, scoped by tenant_id)
+-- 2. Shipments table (fictional maritime dairy records, scoped by tenant_id)
 CREATE TABLE IF NOT EXISTS shipments (
     shipment_id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     owner_user_id TEXT NOT NULL,
+    product_type TEXT NOT NULL DEFAULT '',
+    quantity TEXT NOT NULL DEFAULT '',
     origin_port TEXT NOT NULL,
     origin_country TEXT NOT NULL,
     destination_port TEXT NOT NULL,
@@ -34,6 +36,9 @@ CREATE TABLE IF NOT EXISTS shipments (
     status TEXT NOT NULL,
     eta_utc TEXT NOT NULL,
     cargo_description TEXT NOT NULL,
+    required_temp_c TEXT NOT NULL DEFAULT '',
+    current_temp_c NUMERIC(5, 2),
+    cold_chain_status TEXT NOT NULL DEFAULT 'NOMINAL',
     hs_code TEXT NOT NULL,
     incoterms TEXT NOT NULL,
     cargo_value_usd NUMERIC(14, 2) NOT NULL,
@@ -101,6 +106,27 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_hitl_tenant_status ON hitl_review_queue (tenant_id, status, created_at DESC);
+
+-- 5b. Local-development users (salted PBKDF2-SHA256 hashes) & server-side sessions
+CREATE TABLE IF NOT EXISTS local_users (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS local_sessions (
+    session_token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES local_users(username) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_sessions_user ON local_sessions (username, revoked);
 
 -- 6. Strictly enforce read-only permissions for `routewise_readonly`
 REVOKE ALL ON DATABASE routewise FROM routewise_readonly;

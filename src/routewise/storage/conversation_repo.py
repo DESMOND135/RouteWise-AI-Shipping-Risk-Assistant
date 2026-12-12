@@ -40,11 +40,42 @@ def _parse_json(value: Any, default: Any) -> Any:
     return default
 
 
+class ConversationAccessError(PermissionError):
+    """Raised when a user or tenant attempts to access another user's conversation."""
+
+
 class ConversationRepository:
-    """Stores and retrieves conversations scoped to `(tenant_id, user_id)`."""
+    """Stores and retrieves conversations strictly scoped to `(tenant_id, user_id)`."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+
+    def verify_conversation_access(
+        self, tenant_id: str, user_id: str, conversation_id: str
+    ) -> dict[str, Any] | None:
+        """Verify ownership of `conversation_id`.
+
+        Returns the conversation row if owned by `(tenant_id, user_id)`, returns
+        `None` if the conversation does not exist, and raises
+        `ConversationAccessError` if it belongs to a different user or tenant.
+        """
+        with self.db.write_connection() as conn:
+            row = self.db.execute_fetchone(
+                conn,
+                """
+                SELECT conversation_id, tenant_id, user_id, title, summary, created_at, updated_at
+                FROM conversations
+                WHERE conversation_id = %s
+                """,
+                (conversation_id,),
+            )
+        if not row:
+            return None
+        if row["tenant_id"] != tenant_id or row["user_id"] != user_id:
+            raise ConversationAccessError(
+                "Access denied: this conversation belongs to a different user or organization."
+            )
+        return row
 
     def ensure_conversation(
         self,
@@ -53,14 +84,17 @@ class ConversationRepository:
         conversation_id: str | None,
         initial_message: str,
     ) -> str:
-        """Return existing owned conversation_id or create a new conversation."""
+        """Return existing owned conversation_id or create a new conversation.
+
+        Raises `ConversationAccessError` if the caller supplies an existing
+        `conversation_id` owned by another user or tenant.
+        """
         if conversation_id:
-            existing = self.get_conversation_meta(tenant_id, user_id, conversation_id)
+            existing = self.verify_conversation_access(tenant_id, user_id, conversation_id)
             if existing:
                 return conversation_id
 
         conv_id = conversation_id or f"conv-{uuid.uuid4().hex[:12]}"
-        # If an unowned conversation_id collided, generate a fresh one to preserve isolation
         with self.db.write_connection() as conn:
             row = self.db.execute_fetchone(
                 conn,
@@ -68,9 +102,11 @@ class ConversationRepository:
                 (conv_id,),
             )
             if row and (row["tenant_id"] != tenant_id or row["user_id"] != user_id):
-                conv_id = f"conv-{uuid.uuid4().hex[:12]}"
+                raise ConversationAccessError(
+                    "Access denied: this conversation belongs to a different user or organization."
+                )
 
-            title = initial_message.strip().replace("\n", " ")[:72] or "New Shipping Session"
+            title = initial_message.strip().replace("\n", " ")[:72] or "New Dairy Shipping Session"
             now = _now_iso()
             self.db.execute_write(
                 conn,
@@ -107,6 +143,7 @@ class ConversationRepository:
         content: str,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        self.verify_conversation_access(tenant_id, user_id, conversation_id)
         now = _now_iso()
         meta_str = json.dumps(metadata or {})
         with self.db.write_connection() as conn:
@@ -121,12 +158,17 @@ class ConversationRepository:
             )
             self.db.execute_write(
                 conn,
-                "UPDATE conversations SET updated_at = %s WHERE conversation_id = %s",
-                (now, conversation_id),
+                """
+                UPDATE conversations
+                SET updated_at = %s
+                WHERE conversation_id = %s AND tenant_id = %s AND user_id = %s
+                """,
+                (now, conversation_id, tenant_id, user_id),
             )
             conn.commit()
 
     def update_summary(self, conversation_id: str, tenant_id: str, user_id: str, summary: str) -> None:
+        self.verify_conversation_access(tenant_id, user_id, conversation_id)
         with self.db.write_connection() as conn:
             self.db.execute_write(
                 conn,
@@ -146,6 +188,7 @@ class ConversationRepository:
         user_id: str,
         state_payload: dict[str, Any],
     ) -> None:
+        self.verify_conversation_access(tenant_id, user_id, conversation_id)
         now = _now_iso()
         state_str = json.dumps(state_payload)
         with self.db.write_connection() as conn:
@@ -165,6 +208,7 @@ class ConversationRepository:
     def load_agent_state(
         self, tenant_id: str, user_id: str, conversation_id: str
     ) -> dict[str, Any] | None:
+        self.verify_conversation_access(tenant_id, user_id, conversation_id)
         with self.db.write_connection() as conn:
             row = self.db.execute_fetchone(
                 conn,
@@ -188,7 +232,10 @@ class ConversationRepository:
                 SELECT c.conversation_id, c.title, c.summary, c.updated_at,
                        COUNT(m.message_id) AS message_count
                 FROM conversations c
-                LEFT JOIN conversation_messages m ON c.conversation_id = m.conversation_id
+                LEFT JOIN conversation_messages m
+                    ON c.conversation_id = m.conversation_id
+                   AND c.tenant_id = m.tenant_id
+                   AND c.user_id = m.user_id
                 WHERE c.tenant_id = %s AND c.user_id = %s
                 GROUP BY c.conversation_id, c.title, c.summary, c.updated_at
                 ORDER BY c.updated_at DESC
@@ -210,7 +257,7 @@ class ConversationRepository:
     def get_conversation_detail(
         self, tenant_id: str, user_id: str, conversation_id: str
     ) -> dict[str, Any] | None:
-        meta = self.get_conversation_meta(tenant_id, user_id, conversation_id)
+        meta = self.verify_conversation_access(tenant_id, user_id, conversation_id)
         if not meta:
             return None
         with self.db.write_connection() as conn:

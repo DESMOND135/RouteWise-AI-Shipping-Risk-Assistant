@@ -12,7 +12,7 @@ from routewise.tools.weather_tool import WeatherTool
 def test_orchestrator_routes_multi_tool_and_triggers_hitl(container):
     resp = container.orchestrator.run(
         ChatRequest(
-            message="Assess risk, compliance documents, and weather for shipment SHP-2026-1001.",
+            message="Assess cold-chain risk, compliance SOPs, and weather for milk shipment SHP-2026-1001.",
             tenant_id="tenant-acme",
             user_id="alice-ops",
         )
@@ -23,7 +23,7 @@ def test_orchestrator_routes_multi_tool_and_triggers_hitl(container):
     assert "weather_tool" in tools_called
     assert "SHP-2026-1001" in resp.referenced_shipment_ids
     assert len(resp.citations) >= 1
-    # SHP-2026-1001 is USD 420k + Class 9 Hazmat + Rotterdam Winter Gale -> HITL triggered!
+    # SHP-2026-1001 is USD 285k milk reefer + TEMP_EXCURSION_WARNING + Rotterdam Winter Gale -> HITL!
     assert resp.hitl.requires_review is True
     assert resp.hitl.review_id is not None
 
@@ -82,7 +82,7 @@ def test_greeting_after_compliance_question_skips_tools_and_hitl(container):
     """A conversational greeting after a compliance question must not call tools or trigger HITL."""
     r1 = container.orchestrator.run(
         ChatRequest(
-            message="What documents are required for UN3480 lithium-ion batteries entering Rotterdam?",
+            message="What storage temperature rules apply to chilled milk and frozen butter?",
             tenant_id="tenant-acme",
             user_id="alice-ops",
         )

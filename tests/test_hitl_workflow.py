@@ -11,11 +11,11 @@ from routewise.config import Settings
 
 
 def test_hitl_full_approval_and_rejection_lifecycle_with_token_protection(api_client):
-    # 1. Trigger a review via fictional high-value hazmat + storm shipment SHP-2026-1001
+    # 1. Trigger a review via fictional high-value chilled milk excursion + storm shipment SHP-2026-1001
     r1 = api_client.post(
         "/api/v1/chat",
         json={
-            "message": "Assess risk, weather, and compliance requirements for shipment SHP-2026-1001.",
+            "message": "Assess cold-chain risk, weather, and compliance SOPs for milk shipment SHP-2026-1001.",
             "tenant_id": "tenant-acme",
             "user_id": "alice-ops",
             "bypass_cache": True,
@@ -34,7 +34,7 @@ def test_hitl_full_approval_and_rejection_lifecycle_with_token_protection(api_cl
     assert rev_id in mail["body"]
     assert mail["review_url"] in mail["body"]
     assert "SHP-2026-1001" not in mail["body"]
-    assert "420,000" not in mail["body"]
+    assert "285,000" not in mail["body"]
     token = mail["approval_token"]
 
     # 3. While PENDING_REVIEW, public status hides the unapproved draft answer
@@ -68,7 +68,7 @@ def test_hitl_full_approval_and_rejection_lifecycle_with_token_protection(api_cl
         json={
             "decision": "APPROVED",
             "approval_token": token,
-            "reviewer_note": "Confirmed UN 38.3 summary and Rotterdam storm plan.",
+            "reviewer_note": "Confirmed milk thermograph audit and Rotterdam storm plan.",
         },
     )
     assert approved.status_code == 200
@@ -78,7 +78,7 @@ def test_hitl_full_approval_and_rejection_lifecycle_with_token_protection(api_cl
     assert pub_approved["status"] == "APPROVED"
     assert pub_approved["approved_answer"] is not None
     assert "SHP-2026-1001" in pub_approved["approved_answer"]
-    assert "Confirmed UN 38.3" in pub_approved["reviewer_note"]
+    assert "Confirmed milk thermograph" in pub_approved["reviewer_note"]
 
     # 6. Replaying the token after a decision is blocked (409 Conflict)
     replay = api_client.post(
@@ -108,19 +108,23 @@ def test_hitl_rejected_review_keeps_draft_hidden(api_client):
         json={
             "decision": "REJECTED",
             "approval_token": token,
-            "reviewer_note": "Needs updated ECCN statement from broker first.",
+            "reviewer_note": "Needs updated veterinary health certificate from dairy plant first.",
         },
     )
     assert rej.status_code == 200
     pub = api_client.get(f"/api/v1/reviews/{rev_id}/status?tenant_id=tenant-acme").json()
     assert pub["status"] == "REJECTED"
     assert pub["approved_answer"] is None
-    assert "ECCN" in pub["reviewer_note"]
+    assert "veterinary" in pub["reviewer_note"]
 
 
 def test_hitl_smtp_failure_is_graceful_and_preserves_review_item(tmp_path: Path):
     """If SMTP cannot send (missing credentials), chat still succeeds and review stays PENDING_REVIEW."""
+    import json
+
+    creds_json = tmp_path / "creds.json"
     settings = Settings(
+        app_env="local",
         storage_backend="sqlite",
         sqlite_db_path=str(tmp_path / "smtp_fail.db"),
         vector_store_backend="local",
@@ -132,16 +136,21 @@ def test_hitl_smtp_failure_is_graceful_and_preserves_review_item(tmp_path: Path)
         email_provider="smtp",
         smtp_username="your_smtp_sender_email_here",
         smtp_password="your_smtp_app_password_here",
+        local_auth_required=True,
+        local_creds_json_path=str(creds_json),
+        local_creds_txt_path=str(tmp_path / "creds.txt"),
     )
     app = create_app(settings=settings, auto_bootstrap=True)
     with TestClient(app) as client:
+        creds = json.loads(creds_json.read_text(encoding="utf-8"))
+        tok = client.post(
+            "/api/v1/auth/login",
+            json={"username": "user1", "password": creds["user1"]},
+        ).json()["session_token"]
         resp = client.post(
             "/api/v1/chat",
-            json={
-                "message": "Assess risk and weather for shipment SHP-2026-1001.",
-                "tenant_id": "tenant-acme",
-                "user_id": "alice-ops",
-            },
+            json={"message": "Assess risk and weather for shipment SHP-2026-1001."},
+            headers={"Authorization": f"Bearer {tok}"},
         )
         assert resp.status_code == 200
         hitl = resp.json()["hitl"]
@@ -149,3 +158,12 @@ def test_hitl_smtp_failure_is_graceful_and_preserves_review_item(tmp_path: Path)
         assert hitl["status"] == "PENDING_REVIEW"
         assert hitl["email_status"] == "FAILED"
         assert "SMTP credentials" in hitl["email_error"]
+
+        # Public status endpoint also exposes honest email_status and email_error (never claims SENT)
+        pub = client.get(
+            f"/api/v1/reviews/{hitl['review_id']}/status",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert pub.status_code == 200
+        assert pub.json()["email_status"] == "FAILED"
+        assert "SMTP credentials" in pub.json()["email_error"]
