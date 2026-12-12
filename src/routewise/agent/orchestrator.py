@@ -1,0 +1,1218 @@
+"""Single-agent LangGraph StateGraph orchestrator for RouteWise AI.
+
+Architecture notes:
+- This is intentionally ONE orchestrator agent (NOT a multi-agent system).
+- Full LangGraph workflow (`run` — non-streaming):
+      START
+        -> guardrail_in      (input validation, injection check, PII redaction)
+        -> cache_lookup      (tenant/user-isolated semantic cache + follow-up bypass)
+        -> plan_tools        (LLM native tool planner when enabled, else deterministic router;
+                              conversational greetings return `[]` so zero tools are called)
+        -> execute_tool_step (bounded loop with MAX_AGENT_STEPS & TOOL_TIMEOUT_SECONDS)
+        -> synthesize        (grounded LLM or deterministic synthesis with [doc, p. X] citations)
+        -> hitl_assess       (risk triggers -> local HITL review queue; skipped if no tools triggered risk)
+        -> guardrail_out     (runs on BOTH fresh AND cached responses!)
+        -> persist_and_cache (PostgreSQL/SQLite full history, summary, state snapshot, cache write)
+      END
+- Streaming workflow (`run_stream` — SSE):
+  Runs a compiled pre-synthesis LangGraph subgraph (`guardrail_in -> cache_lookup ->
+  plan_tools -> execute_tool_step`), then genuinely streams model tokens via
+  `LLMGateway.stream_synthesize_with_llm()` with incremental PII scrubbing per chunk,
+  followed by full-answer `guardrail_out`, `hitl_assess`, and `persist_and_cache`.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from typing import Any, Iterator, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from routewise.cache.semantic_cache import SemanticCache
+from routewise.config import Settings
+from routewise.hitl.review_queue import HitlReviewQueue
+from routewise.llm.gateway import LLMGateway
+from routewise.observability.logging_config import get_logger
+from routewise.observability.tracing import langsmith_run_context, trace_span
+from routewise.schemas import (
+    ChatRequest,
+    ChatResponse,
+    Citation,
+    GuardrailReport,
+    HitlReviewSummary,
+    ToolCallTrace,
+)
+from routewise.security.guardrails import (
+    check_input,
+    check_output,
+    redact_pii,
+    validate_identifier,
+)
+from routewise.storage.conversation_repo import ConversationRepository
+from routewise.tools.compliance_tool import ComplianceRAGTool
+from routewise.tools.shipment_tool import ShipmentTool
+from routewise.tools.weather_tool import WeatherTool
+from routewise.tools.web_search_tool import WebSearchTool
+
+logger = get_logger("routewise.agent.orchestrator")
+
+_SHIPMENT_ID_RE = re.compile(r"\bSHP-\d{4}-\d{4}\b", re.IGNORECASE)
+_GREETING_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:hi|hello|hey|yo|greetings|howdy)(?:\s+(?:there|routewise|assistant|bot))?"
+    r"(?:[\s,!?.]+(?:how\s+are\s+you(?:\s+doing)?|what'?s\s+up|how'?s\s+it\s+going))?"
+    r"|good\s+(?:morning|afternoon|evening)"
+    r"|how\s+are\s+you(?:\s+doing)?"
+    r"|(?:thanks|thank\s+you|thx)(?:\s+(?:so\s+much|a\s+lot|very\s+much))?"
+    r"|(?:bye|goodbye|see\s+you)"
+    r")[\s!?.]*$",
+    re.IGNORECASE,
+)
+_KNOWN_PORTS = [
+    "rotterdam",
+    "shanghai",
+    "los angeles",
+    "long beach",
+    "hamburg",
+    "singapore",
+    "new york",
+    "antwerp",
+    "mumbai",
+    "shenzhen",
+    "busan",
+    "yokohama",
+]
+
+
+def is_greeting_or_smalltalk(text: str) -> bool:
+    """Return True for pure greetings/pleasantries that should not invoke domain tools."""
+    return bool(_GREETING_RE.match((text or "").strip()))
+
+
+class OrchestratorState(TypedDict, total=False):
+    request_id: str
+    tenant_id: str
+    user_id: str
+    conversation_id: str
+    raw_question: str
+    sanitized_question: str
+    bypass_cache: bool
+    has_prior_turns: bool
+    conversation_summary: str
+    prior_agent_state: dict[str, Any]
+
+    # Guardrails
+    input_allowed: bool
+    input_flags: list[str]
+    output_flags: list[str]
+    pii_redacted: bool
+    refusal_message: str
+
+    # Cache
+    cache_status: str
+    cache_similarity: float | None
+    cache_hit_payload: dict[str, Any] | None
+
+    # Planning & bounded tool execution
+    planned_tools: list[dict[str, Any]]
+    next_tool_index: int
+    step_count: int
+    tool_traces: list[dict[str, Any]]
+    tool_errors: list[str]
+    shipment_results: list[dict[str, Any]]
+    referenced_shipment_ids: list[str]
+    rag_result: dict[str, Any] | None
+    weather_results: list[dict[str, Any]]
+    web_results: list[dict[str, Any]]
+
+    # Synthesis & HITL
+    mode: str
+    draft_answer: str
+    final_answer: str
+    citations: list[dict[str, Any]]
+    hitl_summary: dict[str, Any]
+    started_at: float
+
+
+class RouteWiseOrchestrator:
+    """Single-agent LangGraph orchestrator wiring tools, RAG, cache, guardrails, and persistence."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        shipment_tool: ShipmentTool,
+        compliance_tool: ComplianceRAGTool,
+        weather_tool: WeatherTool,
+        web_search_tool: WebSearchTool,
+        conversation_repo: ConversationRepository,
+        semantic_cache: SemanticCache,
+        hitl_queue: HitlReviewQueue,
+        llm_gateway: LLMGateway,
+    ) -> None:
+        self.settings = settings
+        self.shipment_tool = shipment_tool
+        self.compliance_tool = compliance_tool
+        self.weather_tool = weather_tool
+        self.web_search_tool = web_search_tool
+        self.conversation_repo = conversation_repo
+        self.semantic_cache = semantic_cache
+        self.hitl_queue = hitl_queue
+        self.llm_gateway = llm_gateway
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rw-tool")
+        self._graph = self._build_graph()
+        self._prep_graph = self._build_prep_graph()
+
+    def _build_graph(self):
+        """Full non-streaming LangGraph StateGraph."""
+        graph = StateGraph(OrchestratorState)
+        graph.add_node("guardrail_in", self._node_guardrail_in)
+        graph.add_node("cache_lookup", self._node_cache_lookup)
+        graph.add_node("plan_tools", self._node_plan_tools)
+        graph.add_node("execute_tool_step", self._node_execute_tool_step)
+        graph.add_node("synthesize", self._node_synthesize)
+        graph.add_node("hitl_assess", self._node_hitl_assess)
+        graph.add_node("guardrail_out", self._node_guardrail_out)
+        graph.add_node("persist_and_cache", self._node_persist_and_cache)
+
+        graph.add_edge(START, "guardrail_in")
+        graph.add_conditional_edges(
+            "guardrail_in",
+            self._route_after_guardrail_in,
+            {"blocked": "persist_and_cache", "ok": "cache_lookup"},
+        )
+        graph.add_conditional_edges(
+            "cache_lookup",
+            self._route_after_cache,
+            # IMPORTANT: Cached hits STILL go through guardrail_out before returning!
+            {"hit": "guardrail_out", "miss": "plan_tools"},
+        )
+        graph.add_conditional_edges(
+            "plan_tools",
+            self._route_after_plan,
+            {"execute": "execute_tool_step", "synthesize": "synthesize"},
+        )
+        graph.add_conditional_edges(
+            "execute_tool_step",
+            self._route_after_tool_step,
+            {"more_tools": "execute_tool_step", "done": "synthesize"},
+        )
+        graph.add_edge("synthesize", "hitl_assess")
+        graph.add_edge("hitl_assess", "guardrail_out")
+        graph.add_edge("guardrail_out", "persist_and_cache")
+        graph.add_edge("persist_and_cache", END)
+        return graph.compile()
+
+    def _build_prep_graph(self):
+        """Pre-synthesis LangGraph subgraph used by `run_stream` before genuine token streaming."""
+        graph = StateGraph(OrchestratorState)
+        graph.add_node("guardrail_in", self._node_guardrail_in)
+        graph.add_node("cache_lookup", self._node_cache_lookup)
+        graph.add_node("plan_tools", self._node_plan_tools)
+        graph.add_node("execute_tool_step", self._node_execute_tool_step)
+
+        graph.add_edge(START, "guardrail_in")
+        graph.add_conditional_edges(
+            "guardrail_in",
+            self._route_after_guardrail_in,
+            {"blocked": END, "ok": "cache_lookup"},
+        )
+        graph.add_conditional_edges(
+            "cache_lookup",
+            self._route_after_cache,
+            {"hit": END, "miss": "plan_tools"},
+        )
+        graph.add_conditional_edges(
+            "plan_tools",
+            self._route_after_plan,
+            {"execute": "execute_tool_step", "synthesize": END},
+        )
+        graph.add_conditional_edges(
+            "execute_tool_step",
+            self._route_after_tool_step,
+            {"more_tools": "execute_tool_step", "done": END},
+        )
+        return graph.compile()
+
+    # ------------------------------------------------------------------
+    # Conditional routers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _route_after_guardrail_in(state: OrchestratorState) -> str:
+        return "ok" if state.get("input_allowed", False) else "blocked"
+
+    @staticmethod
+    def _route_after_cache(state: OrchestratorState) -> str:
+        return "hit" if state.get("cache_status") == "HIT" else "miss"
+
+    @staticmethod
+    def _route_after_plan(state: OrchestratorState) -> str:
+        planned = state.get("planned_tools") or []
+        return "execute" if planned else "synthesize"
+
+    def _route_after_tool_step(self, state: OrchestratorState) -> str:
+        idx = state.get("next_tool_index", 0)
+        planned = state.get("planned_tools") or []
+        steps = state.get("step_count", 0)
+        if idx < len(planned) and steps < self.settings.max_agent_steps:
+            return "more_tools"
+        return "done"
+
+    # ------------------------------------------------------------------
+    # Graph nodes
+    # ------------------------------------------------------------------
+    def _node_guardrail_in(self, state: OrchestratorState) -> dict[str, Any]:
+        res = check_input(state["raw_question"], tenant_id=state["tenant_id"])
+        if not res.allowed:
+            logger.warning(
+                "Input blocked by guardrails: flags=%s",
+                res.flags,
+                extra={
+                    "request_id": state["request_id"],
+                    "tenant_id": state["tenant_id"],
+                    "event": "guardrail_in_blocked",
+                },
+            )
+            return {
+                "input_allowed": False,
+                "input_flags": res.flags,
+                "pii_redacted": res.pii_redacted,
+                "sanitized_question": res.sanitized_text,
+                "final_answer": res.refusal_message,
+                "cache_status": "DISABLED",
+                "mode": self.llm_gateway.effective_mode,
+                "hitl_summary": HitlReviewSummary().model_dump(),
+            }
+        return {
+            "input_allowed": True,
+            "input_flags": res.flags,
+            "pii_redacted": res.pii_redacted,
+            "sanitized_question": res.sanitized_text,
+        }
+
+    def _node_cache_lookup(self, state: OrchestratorState) -> dict[str, Any]:
+        lookup = self.semantic_cache.lookup(
+            tenant_id=state["tenant_id"],
+            user_id=state["user_id"],
+            question=state["sanitized_question"],
+            has_prior_turns=state.get("has_prior_turns", False),
+            bypass_requested=state.get("bypass_cache", False),
+        )
+        if lookup.hit and lookup.payload:
+            payload = lookup.payload
+            return {
+                "cache_status": "HIT",
+                "cache_similarity": lookup.similarity,
+                "cache_hit_payload": payload,
+                "draft_answer": payload.get("answer", ""),
+                "citations": payload.get("citations", []),
+                "tool_traces": payload.get("tool_calls", []),
+                "referenced_shipment_ids": payload.get("referenced_shipment_ids", []),
+                "hitl_summary": payload.get("hitl", HitlReviewSummary().model_dump()),
+                "mode": payload.get("mode", self.llm_gateway.effective_mode),
+            }
+        return {
+            "cache_status": lookup.status,
+            "cache_similarity": lookup.similarity,
+            "cache_hit_payload": None,
+        }
+
+    def _deterministic_plan(self, question: str, prior_state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Transparent rule/keyword router used in DEMO mode (or if LLM planning fails)."""
+        if is_greeting_or_smalltalk(question):
+            return []
+
+        q_lower = question.lower()
+        plan: list[dict[str, Any]] = []
+
+        # 1. Detect explicit or prior-turn shipment IDs
+        shp_matches = [m.upper() for m in _SHIPMENT_ID_RE.findall(question)]
+        prior_shipments = list(prior_state.get("last_shipment_ids") or [])
+        prior_ports = list(prior_state.get("last_ports") or [])
+
+        wants_shipment = bool(shp_matches) or any(
+            kw in q_lower
+            for kw in (
+                "shipment",
+                "shipments",
+                "cargo",
+                "vessel",
+                "eta",
+                "status",
+                "hold",
+                "delayed",
+                "hazmat",
+                "my orders",
+                "list all",
+            )
+        )
+
+        # Follow-up pronoun referencing a prior shipment
+        is_followup_ref = (
+            not shp_matches
+            and bool(prior_shipments)
+            and bool(re.search(r"\b(it|its|that|this|there)\b", q_lower))
+        )
+
+        if shp_matches:
+            for sid in shp_matches[:2]:
+                plan.append({"tool": "shipment_tool", "args": {"shipment_id": sid}})
+        elif is_followup_ref:
+            plan.append({"tool": "shipment_tool", "args": {"shipment_id": prior_shipments[0]}})
+        elif wants_shipment:
+            status_filter = None
+            if "hold" in q_lower:
+                status_filter = "CUSTOMS_HOLD"
+            elif "delay" in q_lower:
+                status_filter = "DELAYED"
+            elif "transit" in q_lower:
+                status_filter = "IN_TRANSIT"
+            elif "deliver" in q_lower:
+                status_filter = "DELIVERED"
+            elif "book" in q_lower:
+                status_filter = "BOOKED"
+
+            matched_port = next((p for p in _KNOWN_PORTS if p in q_lower), None)
+            hazmat_only = any(
+                w in q_lower
+                for w in ("hazmat", "dangerous", "flammable", "lithium", "un3480", "un1993")
+            )
+            plan.append(
+                {
+                    "tool": "shipment_tool",
+                    "args": {
+                        "status": status_filter,
+                        "port": matched_port,
+                        "hazmat_only": hazmat_only,
+                    },
+                }
+            )
+
+        # 2. Compliance RAG check
+        wants_compliance = any(
+            kw in q_lower
+            for kw in (
+                "compliance",
+                "customs",
+                "regulation",
+                "rule",
+                "policy",
+                "requirement",
+                "require",
+                "document",
+                "ics2",
+                "isf",
+                "cbp",
+                "imdg",
+                "lithium",
+                "battery",
+                "un3480",
+                "un1993",
+                "un 38.3",
+                "hazmat",
+                "dangerous",
+                "sanction",
+                "dual-use",
+                "dual use",
+                "eccn",
+                "euc",
+                "cold-chain",
+                "reefer",
+                "gdp",
+                "hold",
+                "risk",
+                "certificate",
+                "filing",
+                "liquidated damages",
+                "penalty",
+                "flash point",
+                "aviation",
+                "drone",
+                "spacecraft",
+            )
+        )
+        if wants_compliance:
+            plan.append({"tool": "compliance_rag_tool", "args": {"query": question}})
+
+        # 3. Weather check
+        matched_ports = [p for p in _KNOWN_PORTS if p in q_lower]
+        wants_weather = any(
+            kw in q_lower
+            for kw in (
+                "weather",
+                "storm",
+                "wind",
+                "wave",
+                "gale",
+                "typhoon",
+                "fog",
+                "forecast",
+                "sea condition",
+                "risk",
+            )
+        )
+        if wants_weather:
+            target_port = matched_ports[0] if matched_ports else (prior_ports[0] if prior_ports else None)
+            if target_port:
+                plan.append({"tool": "weather_tool", "args": {"location": target_port}})
+            elif not shp_matches and (
+                "weather" in q_lower or "storm" in q_lower or "forecast" in q_lower
+            ):
+                plan.append({"tool": "weather_tool", "args": {"location": "Rotterdam"}})
+
+        # 4. Web search check (news, advisories, congestion, strikes, canal disruptions)
+        wants_web = any(
+            kw in q_lower
+            for kw in (
+                "news",
+                "advisory",
+                "advisories",
+                "latest",
+                "current",
+                "congestion",
+                "strike",
+                "disruption",
+                "red sea",
+                "suez",
+                "panama",
+                "canal",
+                "tariff",
+                "bulletin",
+                "web search",
+            )
+        )
+        if wants_web:
+            plan.append({"tool": "web_search_tool", "args": {"query": question}})
+
+        # Default fallback for non-greeting domain queries: search compliance docs
+        if not plan:
+            plan.append({"tool": "compliance_rag_tool", "args": {"query": question}})
+
+        return plan[: self.settings.max_agent_steps]
+
+    def _node_plan_tools(self, state: OrchestratorState) -> dict[str, Any]:
+        prior_state = state.get("prior_agent_state") or {}
+        known_shipments = list(prior_state.get("last_shipment_ids") or [])
+        question = state["sanitized_question"]
+
+        mode = self.llm_gateway.effective_mode
+        plan: list[dict[str, Any]] | None = None
+
+        # Fast-path pure greetings without wasting a tool-planning LLM call
+        if is_greeting_or_smalltalk(question):
+            plan = []
+        elif self.llm_gateway.is_llm_enabled:
+            plan = self.llm_gateway.plan_tools_with_llm(
+                question=question,
+                conversation_summary=state.get("conversation_summary", ""),
+                known_shipment_ids=known_shipments,
+            )
+
+        # IMPORTANT: Only fall back when `plan is None` (planning error or demo mode).
+        # An intentional `plan == []` from the LLM means "zero tools needed — reply directly".
+        if plan is None:
+            plan = self._deterministic_plan(question, prior_state)
+            if self.llm_gateway.is_llm_enabled:
+                mode = f"{mode}(router_fallback)"
+
+        logger.info(
+            "Planned %d tool step(s): %s",
+            len(plan),
+            [p["tool"] for p in plan],
+            extra={"request_id": state["request_id"], "event": "plan_tools"},
+        )
+        return {
+            "planned_tools": plan,
+            "next_tool_index": 0,
+            "step_count": 0,
+            "tool_traces": [],
+            "tool_errors": [],
+            "shipment_results": [],
+            "referenced_shipment_ids": [],
+            "rag_result": None,
+            "weather_results": [],
+            "web_results": [],
+            "mode": mode,
+        }
+
+    def _invoke_with_timeout(self, fn, *args, **kwargs):
+        future = self._executor.submit(fn, *args, **kwargs)
+        return future.result(timeout=self.settings.tool_timeout_seconds)
+
+    def _node_execute_tool_step(self, state: OrchestratorState) -> dict[str, Any]:
+        planned = list(state.get("planned_tools") or [])
+        idx = state.get("next_tool_index", 0)
+        step_count = state.get("step_count", 0)
+
+        if idx >= len(planned) or step_count >= self.settings.max_agent_steps:
+            return {"next_tool_index": len(planned)}
+
+        spec = planned[idx]
+        tool_name = spec["tool"]
+        tool_args = dict(spec.get("args") or {})
+        t0 = time.perf_counter()
+
+        traces = list(state.get("tool_traces") or [])
+        errors = list(state.get("tool_errors") or [])
+        shipments = list(state.get("shipment_results") or [])
+        ref_ids = list(state.get("referenced_shipment_ids") or [])
+        rag_result = state.get("rag_result")
+        weather_results = list(state.get("weather_results") or [])
+        web_results = list(state.get("web_results") or [])
+
+        try:
+            with trace_span(f"tool:{tool_name}", run_type="tool", metadata={"args": tool_args}):
+                if tool_name == "shipment_tool":
+                    out = self._invoke_with_timeout(
+                        self.shipment_tool.run,
+                        tenant_id=state["tenant_id"],
+                        shipment_id=tool_args.get("shipment_id"),
+                        status=tool_args.get("status"),
+                        port=tool_args.get("port"),
+                        hazmat_only=bool(tool_args.get("hazmat_only", False)),
+                    )
+                    shipments.extend(out.get("shipments", []))
+                    for sid in out.get("shipment_ids", []):
+                        if sid not in ref_ids:
+                            ref_ids.append(sid)
+                    summary = out.get("message", "")
+                    is_mock = bool(out.get("is_mock", False))
+
+                    # Dynamic enrichment when a shipment is discovered
+                    q_lower = state["sanitized_question"].lower()
+                    if out.get("shipments"):
+                        s0 = out["shipments"][0]
+                        if any(
+                            w in q_lower
+                            for w in ("risk", "weather", "storm", "delay", "assess", "overview")
+                        ):
+                            dest_port = s0["destination_port"]
+                            if (
+                                not any(p["tool"] == "weather_tool" for p in planned)
+                                and len(planned) < self.settings.max_agent_steps
+                            ):
+                                planned.append({"tool": "weather_tool", "args": {"location": dest_port}})
+                        if any(
+                            w in q_lower
+                            for w in (
+                                "compliance",
+                                "customs",
+                                "requirement",
+                                "rule",
+                                "document",
+                                "hold",
+                                "risk",
+                            )
+                        ):
+                            if (
+                                not any(p["tool"] == "compliance_rag_tool" for p in planned)
+                                and len(planned) < self.settings.max_agent_steps
+                            ):
+                                planned.append(
+                                    {
+                                        "tool": "compliance_rag_tool",
+                                        "args": {
+                                            "query": (
+                                                f"{state['sanitized_question']} "
+                                                f"{s0.get('cargo_description', '')} "
+                                                f"{s0.get('destination_port', '')} "
+                                                f"{s0.get('customs_status', '')}"
+                                            ).strip()
+                                        },
+                                    }
+                                )
+
+                elif tool_name == "compliance_rag_tool":
+                    query = str(tool_args.get("query") or state["sanitized_question"])
+                    if shipments:
+                        s0 = shipments[0]
+                        query = (
+                            f"{query} {s0.get('cargo_description', '')} "
+                            f"{s0.get('hs_code', '')} {s0.get('customs_status', '')}"
+                        )
+                    out = self._invoke_with_timeout(self.compliance_tool.run, query=query)
+                    rag_result = out
+                    summary = out.get("message", "")
+                    is_mock = False
+
+                elif tool_name == "weather_tool":
+                    location = str(tool_args.get("location") or "Rotterdam")
+                    out = self._invoke_with_timeout(self.weather_tool.run, location=location)
+                    weather_results.append(out)
+                    summary = (
+                        f"{out.get('location')}: {out.get('condition')} "
+                        f"(risk={out.get('risk_level')}, wind={out.get('wind_knots')} kt)"
+                    )
+                    is_mock = bool(out.get("is_mock", True))
+
+                elif tool_name == "web_search_tool":
+                    query = str(tool_args.get("query") or state["sanitized_question"])
+                    out = self._invoke_with_timeout(self.web_search_tool.run, query=query)
+                    web_results.append(out)
+                    summary = f"Found {len(out.get('results', []))} maritime advisory result(s)."
+                    is_mock = bool(out.get("is_mock", True))
+                else:
+                    raise ValueError(f"Unknown tool: {tool_name}")
+
+            duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            trace_obj = ToolCallTrace(
+                tool_name=tool_name,
+                arguments=tool_args,
+                status="ok",
+                duration_ms=duration_ms,
+                summary=summary,
+                is_mock=is_mock,
+            ).model_dump()
+            traces.append(trace_obj)
+            logger.info(
+                "Tool %s completed in %.2f ms: %s",
+                tool_name,
+                duration_ms,
+                summary,
+                extra={
+                    "request_id": state["request_id"],
+                    "tool_name": tool_name,
+                    "latency_ms": duration_ms,
+                    "status": "ok",
+                },
+            )
+
+        except FuturesTimeoutError:
+            duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            errors.append(f"{tool_name}:timeout")
+            traces.append(
+                ToolCallTrace(
+                    tool_name=tool_name,
+                    arguments=tool_args,
+                    status="timeout",
+                    duration_ms=duration_ms,
+                    summary=f"Timed out after {self.settings.tool_timeout_seconds}s.",
+                ).model_dump()
+            )
+            logger.error(
+                "Tool %s timed out after %.2f ms",
+                tool_name,
+                duration_ms,
+                extra={"request_id": state["request_id"], "tool_name": tool_name, "status": "timeout"},
+            )
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            errors.append(f"{tool_name}:{type(exc).__name__}")
+            traces.append(
+                ToolCallTrace(
+                    tool_name=tool_name,
+                    arguments=tool_args,
+                    status="error",
+                    duration_ms=duration_ms,
+                    summary=f"Tool failed safely ({type(exc).__name__}).",
+                ).model_dump()
+            )
+            logger.error(
+                "Tool %s failed (%s)",
+                tool_name,
+                type(exc).__name__,
+                extra={
+                    "request_id": state["request_id"],
+                    "tool_name": tool_name,
+                    "error_type": type(exc).__name__,
+                    "status": "error",
+                },
+            )
+
+        return {
+            "planned_tools": planned,
+            "next_tool_index": idx + 1,
+            "step_count": step_count + 1,
+            "tool_traces": traces,
+            "tool_errors": errors,
+            "shipment_results": shipments,
+            "referenced_shipment_ids": ref_ids,
+            "rag_result": rag_result,
+            "weather_results": weather_results,
+            "web_results": web_results,
+        }
+
+    def _build_tool_context(self, state: OrchestratorState) -> str:
+        parts: list[str] = []
+        if state.get("shipment_results"):
+            parts.append(f"SHIPMENTS:\n{state['shipment_results']}")
+        rag = state.get("rag_result")
+        if rag is not None:
+            parts.append(
+                f"COMPLIANCE_RAG (sufficient={rag.get('has_sufficient_evidence')}):\n"
+                f"{rag.get('context_text') or 'INSUFFICIENT_EVIDENCE'}"
+            )
+        if state.get("weather_results"):
+            parts.append(f"WEATHER:\n{state['weather_results']}")
+        if state.get("web_results"):
+            parts.append(f"WEB_ADVISORIES:\n{state['web_results']}")
+        return "\n\n".join(parts)
+
+    def _build_structured_demo_answer(self, state: OrchestratorState) -> str:
+        """Grounded deterministic synthesis used when no LLM is enabled (or on LLM fallback)."""
+        if not (state.get("tool_traces") or []):
+            q = (state.get("sanitized_question") or "").strip().lower()
+            if any(w in q for w in ("thank", "thx")):
+                return "You're welcome! Let me know if you'd like to check any shipments, compliance guidelines, or port conditions."
+            if any(w in q for w in ("bye", "goodbye")):
+                return "Goodbye! Feel free to return anytime you need help evaluating a shipment or compliance requirement."
+            return (
+                "Hello! I'm doing well, thank you for asking. "
+                "I'm **RouteWise AI**, your international shipping risk assistant. "
+                "I can help you check sample shipment records, compliance documentation, "
+                "port weather forecasts, and maritime advisories. What would you like to look into today?"
+            )
+
+        sections: list[str] = []
+        shipments = state.get("shipment_results") or []
+        rag = state.get("rag_result")
+        weathers = state.get("weather_results") or []
+        webs = state.get("web_results") or []
+        errors = state.get("tool_errors") or []
+
+        if any(t["tool_name"] == "shipment_tool" for t in (state.get("tool_traces") or [])):
+            if shipments:
+                lines = ["### Shipment Records (Fictional Sample Data)"]
+                for s in shipments:
+                    hazmat_txt = f"Yes ({s['hazmat_class']})" if s["is_hazmat"] else "No"
+                    lines.append(
+                        f"- **{s['shipment_id']}** ({s['status']} | Customs: `{s['customs_status']}`): "
+                        f"{s['origin_port']} -> {s['destination_port']} via {s['carrier']} "
+                        f"({s['vessel_name']}), ETA `{s['eta_utc']}`. "
+                        f"Cargo: {s['cargo_description']} (HS `{s['hs_code']}`, "
+                        f"Incoterms `{s['incoterms']}`, Value USD {s['cargo_value_usd']:,.0f}, "
+                        f"Hazmat: {hazmat_txt}). Notes: {s['risk_notes']}"
+                    )
+                sections.append("\n".join(lines))
+            else:
+                sections.append(
+                    "### Shipment Records\n"
+                    f"No matching shipment records were found within your workspace (`{state['tenant_id']}`)."
+                )
+
+        if rag is not None:
+            if rag.get("has_sufficient_evidence"):
+                lines = ["### Compliance Guidance (Fictional Sample Policies)"]
+                for p in rag.get("passages", [])[:3]:
+                    snippet = p["text"].replace("\n", " ").strip()
+                    snippet = re.sub(
+                        r"DISCLAIMER:\s*FICTIONAL PROTOTYPE COMPLIANCE DOCUMENT[^.]*\.\s*DO NOT USE AS REAL LEGAL OR SHIPPING ADVICE\.\s*",
+                        "",
+                        snippet,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    if len(snippet) > 700:
+                        snippet = snippet[:697].rstrip() + "..."
+                    lines.append(
+                        f"- {snippet} **[{p['document_name']}, p. {p['page_number']}]**"
+                    )
+                sections.append("\n".join(lines))
+            else:
+                sections.append(
+                    "### Compliance Guidance\n"
+                    "The retrieved sample compliance documents do **not** provide enough "
+                    "information to reliably answer this compliance question. Please consult "
+                    "an official regulatory source or a licensed trade compliance officer."
+                )
+
+        if weathers:
+            lines = ["### Port & Corridor Weather (Simulated Feed)"]
+            for w in weathers:
+                wave_txt = f", waves {w['wave_height_m']}m" if w.get("wave_height_m") is not None else ""
+                lines.append(
+                    f"- **{w.get('location')}**: {w.get('condition')} — "
+                    f"Risk **{w.get('risk_level')}**, wind {w.get('wind_knots')} knots{wave_txt}. "
+                    f"{w.get('advisory', '')}"
+                )
+            sections.append("\n".join(lines))
+
+        if webs:
+            lines = ["### Maritime News & Advisories (Simulated Feed)"]
+            for w in webs:
+                for item in w.get("results", [])[:3]:
+                    lines.append(f"- **{item['title']}**: {item['snippet']}")
+            sections.append("\n".join(lines))
+
+        if errors:
+            sections.append(
+                f"### Service Warnings\nSome checks did not complete cleanly: `{', '.join(errors)}`."
+            )
+
+        return "\n\n".join(sections)
+
+    def _node_synthesize(self, state: OrchestratorState) -> dict[str, Any]:
+        rag = state.get("rag_result")
+        citations = rag.get("citations", []) if rag else []
+        tool_context = self._build_tool_context(state)
+
+        llm_answer = None
+        if self.llm_gateway.is_llm_enabled:
+            llm_answer = self.llm_gateway.synthesize_with_llm(
+                question=state["sanitized_question"],
+                conversation_summary=state.get("conversation_summary", ""),
+                tool_context=tool_context,
+            )
+
+        draft = llm_answer or self._build_structured_demo_answer(state)
+        return {"draft_answer": draft, "citations": citations}
+
+    def _node_hitl_assess(self, state: OrchestratorState) -> dict[str, Any]:
+        reasons = self.hitl_queue.assess_risk_reasons(
+            shipments=state.get("shipment_results") or [],
+            weather_results=state.get("weather_results") or [],
+            rag_result=state.get("rag_result"),
+            tool_errors=state.get("tool_errors") or [],
+        )
+        summary = self.hitl_queue.enqueue_if_needed(
+            conversation_id=state["conversation_id"],
+            tenant_id=state["tenant_id"],
+            user_id=state["user_id"],
+            question=state["sanitized_question"],
+            draft_answer=state.get("draft_answer", ""),
+            reasons=reasons,
+        )
+        return {"hitl_summary": summary.model_dump()}
+
+    def _node_guardrail_out(self, state: OrchestratorState) -> dict[str, Any]:
+        """Runs output guardrails on BOTH freshly generated AND cached answers."""
+        candidate = state.get("draft_answer") or state.get("final_answer") or ""
+        out_check = check_output(candidate, tenant_id=state["tenant_id"])
+        return {
+            "final_answer": out_check.safe_text,
+            "output_flags": out_check.flags,
+            "pii_redacted": bool(state.get("pii_redacted", False) or out_check.pii_redacted),
+        }
+
+    def _node_persist_and_cache(self, state: OrchestratorState) -> dict[str, Any]:
+        conv_id = state["conversation_id"]
+        tenant_id = state["tenant_id"]
+        user_id = state["user_id"]
+        final_answer = state.get("final_answer", "")
+
+        self.conversation_repo.append_message(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role="user",
+            content=state.get("sanitized_question", state["raw_question"]),
+            metadata={"request_id": state["request_id"]},
+        )
+        self.conversation_repo.append_message(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role="assistant",
+            content=final_answer,
+            metadata={
+                "request_id": state["request_id"],
+                "mode": state.get("mode", self.llm_gateway.effective_mode),
+                "cache_status": state.get("cache_status", "MISS"),
+                "cache_similarity": state.get("cache_similarity"),
+                "tool_calls": state.get("tool_traces", []),
+                "citations": state.get("citations", []),
+                "hitl": state.get("hitl_summary", {}),
+                "guardrails": {
+                    "input_allowed": bool(state.get("input_allowed", True)),
+                    "input_flags": list(state.get("input_flags") or []),
+                    "output_flags": list(state.get("output_flags") or []),
+                    "pii_redacted": bool(state.get("pii_redacted", False)),
+                },
+            },
+        )
+
+        prior_state = state.get("prior_agent_state") or {}
+        ref_ids = state.get("referenced_shipment_ids") or prior_state.get("last_shipment_ids") or []
+        ports = [
+            s["destination_port"]
+            for s in (state.get("shipment_results") or [])
+            if s.get("destination_port")
+        ] or prior_state.get("last_ports") or []
+
+        turn_count = int(prior_state.get("turn_count", 0)) + 1
+        prev_summary = state.get("conversation_summary", "")
+        turn_snippet = (
+            f"Turn {turn_count}: Q='{state.get('sanitized_question', '')[:110]}' "
+            f"| Shipments={ref_ids[:3]} | Ports={ports[:3]}"
+        )
+        new_summary = f"{prev_summary}\n{turn_snippet}".strip()[-1400:]
+        self.conversation_repo.update_summary(conv_id, tenant_id, user_id, new_summary)
+
+        self.conversation_repo.save_agent_state(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            state_payload={
+                "turn_count": turn_count,
+                "last_shipment_ids": ref_ids[:5],
+                "last_ports": ports[:5],
+                "last_tools": [t["tool_name"] for t in (state.get("tool_traces") or [])],
+            },
+        )
+
+        should_cache = (
+            state.get("input_allowed", False)
+            and state.get("cache_status") == "MISS"
+            and bool(state.get("tool_traces"))
+            and not (state.get("tool_errors") or [])
+            and "cross_tenant_output_blocked" not in (state.get("output_flags") or [])
+        )
+        if should_cache:
+            self.semantic_cache.store(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                question=state["sanitized_question"],
+                payload={
+                    "answer": final_answer,
+                    "citations": state.get("citations", []),
+                    "tool_calls": state.get("tool_traces", []),
+                    "referenced_shipment_ids": state.get("referenced_shipment_ids", []),
+                    "hitl": state.get("hitl_summary", HitlReviewSummary().model_dump()),
+                    "mode": state.get("mode", self.llm_gateway.effective_mode),
+                },
+                shipment_ids=state.get("referenced_shipment_ids", []),
+            )
+        return {}
+
+    def _prepare_initial_state(self, request: ChatRequest) -> tuple[OrchestratorState, float]:
+        t0 = time.perf_counter()
+        request_id = f"req-{uuid.uuid4().hex[:10]}"
+        tenant_id = validate_identifier(request.tenant_id, "tenant_id")
+        user_id = validate_identifier(request.user_id, "user_id")
+        if request.conversation_id:
+            validate_identifier(request.conversation_id, "conversation_id")
+
+        conv_id = self.conversation_repo.ensure_conversation(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            conversation_id=request.conversation_id,
+            initial_message=request.message,
+        )
+        conv_detail = self.conversation_repo.get_conversation_detail(tenant_id, user_id, conv_id)
+        has_prior_turns = bool(conv_detail and len(conv_detail.get("messages", [])) > 0)
+        summary = (conv_detail or {}).get("summary", "")
+        prior_state = (conv_detail or {}).get("agent_state") or {}
+
+        state: OrchestratorState = {
+            "request_id": request_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "conversation_id": conv_id,
+            "raw_question": request.message,
+            "bypass_cache": request.bypass_cache,
+            "has_prior_turns": has_prior_turns,
+            "conversation_summary": summary,
+            "prior_agent_state": prior_state,
+            "started_at": t0,
+        }
+        return state, t0
+
+    def _build_chat_response(self, final_state: OrchestratorState, t0: float) -> ChatResponse:
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        request_id = final_state["request_id"]
+        tenant_id = final_state["tenant_id"]
+        user_id = final_state["user_id"]
+        conv_id = final_state["conversation_id"]
+
+        logger.info(
+            "Completed chat request in %.2f ms (cache=%s, tools=%d)",
+            latency_ms,
+            final_state.get("cache_status", "MISS"),
+            len(final_state.get("tool_traces") or []),
+            extra={
+                "request_id": request_id,
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "conversation_id": conv_id,
+                "cache_status": final_state.get("cache_status", "MISS"),
+                "latency_ms": latency_ms,
+            },
+        )
+        return ChatResponse(
+            request_id=request_id,
+            conversation_id=conv_id,
+            answer=final_state.get("final_answer", ""),
+            mode=final_state.get("mode", self.llm_gateway.effective_mode),
+            cache_status=final_state.get("cache_status", "MISS"),
+            cache_similarity=final_state.get("cache_similarity"),
+            citations=[Citation(**c) for c in (final_state.get("citations") or [])],
+            tool_calls=[ToolCallTrace(**t) for t in (final_state.get("tool_traces") or [])],
+            referenced_shipment_ids=list(final_state.get("referenced_shipment_ids") or []),
+            guardrails=GuardrailReport(
+                input_allowed=bool(final_state.get("input_allowed", True)),
+                input_flags=list(final_state.get("input_flags") or []),
+                output_flags=list(final_state.get("output_flags") or []),
+                pii_redacted=bool(final_state.get("pii_redacted", False)),
+            ),
+            hitl=HitlReviewSummary(**(final_state.get("hitl_summary") or {})),
+            latency_ms=latency_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Public non-streaming entry point
+    # ------------------------------------------------------------------
+    def run(self, request: ChatRequest) -> ChatResponse:
+        initial_state, t0 = self._prepare_initial_state(request)
+        request_id = initial_state["request_id"]
+        tenant_id = initial_state["tenant_id"]
+        conv_id = initial_state["conversation_id"]
+
+        with langsmith_run_context(
+            project_name=self.settings.langsmith_project,
+            tags=["routewise-ai", f"mode:{self.llm_gateway.effective_mode}"],
+            metadata={
+                "request_id": request_id,
+                "tenant_id": tenant_id,
+                "conversation_id": conv_id,
+            },
+        ):
+            with trace_span(
+                "routewise_orchestrator",
+                run_type="chain",
+                metadata={"request_id": request_id, "tenant_id": tenant_id, "conversation_id": conv_id},
+            ):
+                final_state = self._graph.invoke(
+                    initial_state,
+                    config={
+                        "recursion_limit": max(15, self.settings.max_agent_steps * 3 + 5),
+                        "run_name": "RouteWiseOrchestrator",
+                    },
+                )
+        return self._build_chat_response(final_state, t0)
+
+    # ------------------------------------------------------------------
+    # Public streaming entry point (genuine model token streaming over SSE)
+    # ------------------------------------------------------------------
+    def run_stream(self, request: ChatRequest) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Yield `(event_name, payload)` tuples for SSE streaming.
+
+        Streaming & output guardrails architecture:
+        1. Pre-synthesis LangGraph subgraph runs `guardrail_in -> cache_lookup ->
+           plan_tools -> execute_tool_step` and emits `status` and `tool_trace`.
+        2. When an LLM (e.g., Groq) is enabled, tokens stream genuinely from
+           `LLMGateway.stream_synthesize_with_llm()` as they arrive. Each small
+           chunk buffer is scrubbed for PII/secrets before yielding `chunk`.
+        3. After streaming finishes, full-answer `guardrail_out` (`check_output`),
+           `hitl_assess`, and `persist_and_cache` run over the complete response;
+           the verified final payload is emitted in `complete` (so cross-chunk
+           safety or blocking rules are still enforced authoritatively).
+        """
+        initial_state, t0 = self._prepare_initial_state(request)
+        request_id = initial_state["request_id"]
+        tenant_id = initial_state["tenant_id"]
+        conv_id = initial_state["conversation_id"]
+
+        yield ("status", {"stage": "planning", "message": "Checking request and gathering data..."})
+
+        with langsmith_run_context(
+            project_name=self.settings.langsmith_project,
+            tags=["routewise-ai", "streaming", f"mode:{self.llm_gateway.effective_mode}"],
+            metadata={
+                "request_id": request_id,
+                "tenant_id": tenant_id,
+                "conversation_id": conv_id,
+            },
+        ):
+            with trace_span(
+                "routewise_orchestrator_stream",
+                run_type="chain",
+                metadata={"request_id": request_id, "tenant_id": tenant_id, "conversation_id": conv_id},
+            ):
+                state: OrchestratorState = self._prep_graph.invoke(
+                    initial_state,
+                    config={
+                        "recursion_limit": max(15, self.settings.max_agent_steps * 3 + 5),
+                        "run_name": "RouteWiseOrchestratorPrep",
+                    },
+                )
+
+                # Case 1: Blocked at guardrail_in
+                if not state.get("input_allowed", True):
+                    self._node_persist_and_cache(state)
+                    resp = self._build_chat_response(state, t0)
+                    yield ("chunk", {"delta": resp.answer, "stream_source": "guardrail_refusal"})
+                    yield ("complete", resp.model_dump(mode="json"))
+                    return
+
+                # Case 2: Semantic cache HIT (still runs full guardrail_out!)
+                if state.get("cache_status") == "HIT":
+                    out_upd = self._node_guardrail_out(state)
+                    state.update(out_upd)
+                    self._node_persist_and_cache(state)
+                    resp = self._build_chat_response(state, t0)
+                    yield (
+                        "tool_trace",
+                        {
+                            "cache_status": resp.cache_status,
+                            "tool_calls": [t.model_dump() for t in resp.tool_calls],
+                            "guardrails": resp.guardrails.model_dump(),
+                        },
+                    )
+                    words = resp.answer.split(" ")
+                    for i in range(0, len(words), 6):
+                        piece = " ".join(words[i : i + 6]) + (" " if i + 6 < len(words) else "")
+                        yield ("chunk", {"delta": piece, "stream_source": "semantic_cache"})
+                        time.sleep(0.015)
+                    yield ("complete", resp.model_dump(mode="json"))
+                    return
+
+                # Case 3: Fresh answer synthesis (true model streaming when LLM enabled)
+                rag = state.get("rag_result")
+                citations = rag.get("citations", []) if rag else []
+                state["citations"] = citations
+                yield (
+                    "tool_trace",
+                    {
+                        "cache_status": state.get("cache_status", "MISS"),
+                        "tool_calls": state.get("tool_traces") or [],
+                        "citations": citations,
+                    },
+                )
+
+                tool_context = self._build_tool_context(state)
+                accumulated_parts: list[str] = []
+                streamed_from_model = False
+
+                if self.llm_gateway.is_llm_enabled:
+                    try:
+                        with trace_span("synthesize_stream", run_type="chain"):
+                            for token in self.llm_gateway.stream_synthesize_with_llm(
+                                question=state["sanitized_question"],
+                                conversation_summary=state.get("conversation_summary", ""),
+                                tool_context=tool_context,
+                            ):
+                                streamed_from_model = True
+                                accumulated_parts.append(token)
+                                safe_piece, _ = redact_pii(token)
+                                yield ("chunk", {"delta": safe_piece, "stream_source": "model"})
+                    except Exception as exc:
+                        logger.warning(
+                            "Streaming LLM synthesis failed (%s); falling back to grounded synthesis.",
+                            type(exc).__name__,
+                        )
+                        accumulated_parts = []
+                        streamed_from_model = False
+
+                if streamed_from_model and "".join(accumulated_parts).strip():
+                    state["draft_answer"] = "".join(accumulated_parts).strip()
+                else:
+                    # Demo mode or fallback: stream deterministically in small readable increments
+                    fallback_answer = self._build_structured_demo_answer(state)
+                    state["draft_answer"] = fallback_answer
+                    words = fallback_answer.split(" ")
+                    for i in range(0, len(words), 5):
+                        piece = " ".join(words[i : i + 5]) + (" " if i + 5 < len(words) else "")
+                        yield ("chunk", {"delta": piece, "stream_source": "demo_incremental"})
+                        time.sleep(0.018)
+
+                # Full-answer HITL assessment + authoritative full-answer output guardrails + persistence
+                hitl_upd = self._node_hitl_assess(state)
+                state.update(hitl_upd)
+                out_upd = self._node_guardrail_out(state)
+                state.update(out_upd)
+                self._node_persist_and_cache(state)
+
+                resp = self._build_chat_response(state, t0)
+                yield ("complete", resp.model_dump(mode="json"))

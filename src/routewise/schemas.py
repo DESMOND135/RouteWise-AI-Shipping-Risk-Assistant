@@ -1,0 +1,148 @@
+"""Pydantic v2 request, response, and domain schemas for RouteWise AI."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class Citation(BaseModel):
+    document_name: str
+    page_number: int
+    score: float
+    excerpt: str
+
+
+class ToolCallTrace(BaseModel):
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["ok", "error", "timeout", "skipped"] = "ok"
+    duration_ms: float = 0.0
+    summary: str = ""
+    is_mock: bool = False
+
+
+class GuardrailReport(BaseModel):
+    input_allowed: bool = True
+    input_flags: list[str] = Field(default_factory=list)
+    output_flags: list[str] = Field(default_factory=list)
+    pii_redacted: bool = False
+
+
+class HitlReviewSummary(BaseModel):
+    requires_review: bool = False
+    review_id: str | None = None
+    reasons: list[str] = Field(default_factory=list)
+    status: str = "NOT_REQUIRED"
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: str | None = Field(
+        default=None,
+        description="Optional existing conversation ID to resume a thread.",
+    )
+    user_id: str = Field(
+        default="alice-ops",
+        min_length=1,
+        max_length=64,
+        description="Local dev user identifier (simplified prototype auth).",
+    )
+    tenant_id: str = Field(
+        default="tenant-acme",
+        min_length=1,
+        max_length=64,
+        description="Tenant identifier scoping shipment data, history, and cache.",
+    )
+    bypass_cache: bool = Field(
+        default=False,
+        description="Set true to force fresh execution and skip semantic cache lookup.",
+    )
+
+
+class ChatResponse(BaseModel):
+    request_id: str
+    conversation_id: str
+    answer: str
+    mode: str = Field(
+        description="Execution mode: 'demo' (mock/rule-routed) or LLM provider name."
+    )
+    cache_status: Literal["HIT", "MISS", "BYPASS_CONTEXTUAL", "BYPASS_REQUESTED", "DISABLED"]
+    cache_similarity: float | None = None
+    citations: list[Citation] = Field(default_factory=list)
+    tool_calls: list[ToolCallTrace] = Field(default_factory=list)
+    referenced_shipment_ids: list[str] = Field(default_factory=list)
+    guardrails: GuardrailReport = Field(default_factory=GuardrailReport)
+    hitl: HitlReviewSummary = Field(default_factory=HitlReviewSummary)
+    latency_ms: float = 0.0
+    notice: str = (
+        "PROTOTYPE NOTICE: Uses clearly labelled fictional shipment records, sample "
+        "compliance documents, and mock external feeds where live providers are not configured."
+    )
+
+
+class ConversationMessageOut(BaseModel):
+    role: Literal["user", "assistant", "system"]
+    content: str
+    created_at: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ConversationListItem(BaseModel):
+    conversation_id: str
+    title: str
+    summary: str
+    updated_at: str
+    message_count: int = 0
+
+
+class ConversationDetail(BaseModel):
+    conversation_id: str
+    tenant_id: str
+    user_id: str
+    title: str
+    summary: str
+    messages: list[ConversationMessageOut] = Field(default_factory=list)
+    agent_state: dict[str, Any] | None = None
+
+
+class ComponentHealth(BaseModel):
+    status: Literal["ok", "degraded", "disabled"]
+    backend: str
+    details: str = ""
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    version: str
+    mode: str
+    timestamp_utc: datetime
+    components: dict[str, ComponentHealth]
+
+
+class ShipmentInvalidateResponse(BaseModel):
+    shipment_id: str
+    tenant_id: str
+    invalidated_cache_entries: int
+    message: str
+
+
+class HitlReviewItem(BaseModel):
+    review_id: str
+    conversation_id: str
+    tenant_id: str
+    user_id: str
+    question: str
+    draft_answer: str
+    risk_reasons: list[str]
+    status: Literal["PENDING_REVIEW", "APPROVED", "REJECTED"]
+    reviewer_note: str = ""
+    created_at: str
+    updated_at: str
+
+
+class HitlDecisionRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED"]
+    reviewer_note: str = Field(default="", max_length=1000)

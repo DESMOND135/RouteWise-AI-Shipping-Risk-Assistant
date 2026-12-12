@@ -1,0 +1,130 @@
+"""Centralized configuration for RouteWise AI loaded from environment variables.
+
+Design notes:
+- Defaults are intentionally 100% local, zero-cost, and zero-credential so anyone
+  can clone the repository and run the prototype immediately.
+- Docker services (PostgreSQL, Redis Stack, Weaviate, optional LiteLLM) and
+  local LLMs (Ollama) can be toggled via `.env` without changing application code.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(PROJECT_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Application
+    app_env: str = "local"
+    log_level: str = "INFO"
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
+    api_base_url: str = "http://127.0.0.1:8000"
+
+    # Storage: sqlite (zero-Docker quickstart) or postgresql (Docker Compose)
+    storage_backend: Literal["sqlite", "postgresql"] = "sqlite"
+    sqlite_db_path: str = ".routewise_local/routewise.db"
+    database_url: str = (
+        "postgresql://routewise_app:change_me_local_app_pw@localhost:5432/routewise"
+    )
+    shipment_readonly_database_url: str = (
+        "postgresql://routewise_readonly:change_me_local_ro_pw@localhost:5432/routewise"
+    )
+
+    # Vector store & RAG
+    vector_store_backend: Literal["local", "weaviate"] = "local"
+    local_vector_index_path: str = ".routewise_local/vector_index.json"
+    weaviate_host: str = "localhost"
+    weaviate_http_port: int = 8080
+    weaviate_grpc_port: int = 50051
+
+    embedding_provider: Literal["hashing", "sentence_transformers", "ollama"] = "hashing"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    rag_hybrid_alpha: float = Field(default=0.55, ge=0.0, le=1.0)
+    rag_top_k: int = Field(default=4, ge=1, le=20)
+    rag_min_relevance_score: float = Field(default=0.34, ge=0.0, le=1.0)
+    rag_enable_cross_encoder_rerank: bool = False
+    rag_cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+    # Optional OCR / VLM extensions (clearly disabled by default)
+    enable_paddle_ocr: bool = False
+    enable_vlm_extraction: bool = False
+
+    # Semantic Cache
+    cache_backend: Literal["memory", "redis"] = "memory"
+    redis_url: str = "redis://localhost:6379/0"
+    semantic_cache_enabled: bool = True
+    semantic_cache_threshold: float = Field(default=0.90, ge=0.5, le=0.999)
+    semantic_cache_ttl_seconds: int = Field(default=1800, ge=10)
+
+    # LLM Gateway (demo = offline mock default; groq = optional free-tier hosted LLM)
+    llm_provider: Literal["demo", "groq", "ollama", "litellm", "openai_compatible"] = "demo"
+    llm_model: str = "llama3.2:3b"
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_api_key: str = "not-needed-for-local-ollama"
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    llm_max_tokens: int = Field(default=700, ge=64, le=4096)
+    llm_timeout_seconds: float = Field(default=30.0, ge=1.0)
+
+    # Optional Groq free-tier hosted LLM (OpenAI-compatible endpoint, no local model download)
+    groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_enable_native_tool_calling: bool = True
+
+    # Orchestrator limits
+    max_agent_steps: int = Field(default=5, ge=1, le=12)
+    tool_timeout_seconds: float = Field(default=8.0, ge=0.5, le=60.0)
+
+    # External tools (mock by default)
+    weather_provider: Literal["mock", "mcp", "open_meteo", "openweathermap"] = "mock"
+    openweather_api_key: str = ""
+    web_search_provider: Literal["mock", "tavily"] = "mock"
+    tavily_api_key: str = ""
+
+    # Optional LangSmith tracing (Developer free plan: 5,000 base traces/month)
+    langsmith_tracing: bool = False
+    langsmith_api_key: str = ""
+    langsmith_project: str = "routewise-ai-local"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+    langsmith_scrub_pii: bool = True
+    langsmith_hide_inputs: bool = False
+    langsmith_hide_outputs: bool = False
+
+    # Human-in-the-loop thresholds
+    hitl_high_value_usd: float = 250000.0
+    hitl_min_rag_confidence: float = 0.30
+
+    def resolved_sqlite_path(self) -> Path:
+        p = Path(self.sqlite_db_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    def resolved_vector_index_path(self) -> Path:
+        p = Path(self.local_vector_index_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    @property
+    def compliance_docs_dir(self) -> Path:
+        return PROJECT_ROOT / "data" / "compliance_docs"
+
+    @property
+    def sample_shipments_path(self) -> Path:
+        return PROJECT_ROOT / "data" / "shipments" / "sample_shipments.json"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    return Settings()

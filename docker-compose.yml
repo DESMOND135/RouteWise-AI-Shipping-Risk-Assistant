@@ -1,0 +1,89 @@
+# ==============================================================================
+# RouteWise AI — Local Services via Docker Compose
+# ==============================================================================
+# Starts local-only open-source services with ZERO cloud resources or paid APIs:
+#   - postgres : Shipment records (with DB-level read-only role) + conversations
+#   - redis    : Redis Stack Server (includes RediSearch for vector semantic cache)
+#   - weaviate : Local hybrid vector + BM25 store (BYO local embeddings)
+#   - litellm  : OPTIONAL local LLM gateway (--profile litellm) pointing to Ollama
+#
+# Usage:
+#   docker compose up -d                    # Core services (Postgres, Redis, Weaviate)
+#   docker compose --profile litellm up -d  # Core + optional LiteLLM proxy
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: routewise-postgres
+    environment:
+      POSTGRES_DB: routewise
+      POSTGRES_USER: routewise_app
+      POSTGRES_PASSWORD: change_me_local_app_pw
+    ports:
+      - "5432:5432"
+    volumes:
+      - routewise_pg_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U routewise_app -d routewise"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    # Note: Plain redis:7 does NOT include RediSearch vector indexing.
+    # redis-stack-server bundles RediSearch so Redis performs native KNN vector search.
+    image: redis/redis-stack-server:7.4.0-v1
+    container_name: routewise-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - routewise_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  weaviate:
+    # Configured with DEFAULT_VECTORIZER_MODULE=none so embeddings are generated
+    # locally in Python (zero paid external APIs, ~300-500 MB RAM).
+    image: cr.weaviate.io/semitechnologies/weaviate:1.27.0
+    container_name: routewise-weaviate
+    ports:
+      - "8080:8080"
+      - "50051:50051"
+    environment:
+      QUERY_DEFAULTS_LIMIT: 25
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: /var/lib/weaviate
+      DEFAULT_VECTORIZER_MODULE: none
+      ENABLE_MODULES: ""
+      CLUSTER_HOSTNAME: node1
+    volumes:
+      - routewise_weaviate_data:/var/lib/weaviate
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/v1/.well-known/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  litellm:
+    # Optional local LLM gateway. Start with: docker compose --profile litellm up -d
+    # Routes OpenAI-compatible requests to your local Ollama server (no paid API keys).
+    image: ghcr.io/berriai/litellm:main-v1.57.4
+    container_name: routewise-litellm
+    profiles: ["litellm"]
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./docker/litellm_config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  routewise_pg_data:
+  routewise_redis_data:
+  routewise_weaviate_data:

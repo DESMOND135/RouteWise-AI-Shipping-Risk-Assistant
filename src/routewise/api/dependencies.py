@@ -1,0 +1,108 @@
+"""Application dependency container wiring storage, RAG, cache, tools, and orchestrator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from routewise.agent.orchestrator import RouteWiseOrchestrator
+from routewise.cache.semantic_cache import SemanticCache
+from routewise.config import Settings, get_settings
+from routewise.hitl.review_queue import HitlReviewQueue
+from routewise.llm.gateway import LLMGateway
+from routewise.observability.logging_config import configure_logging, get_logger
+from routewise.observability.tracing import configure_langsmith
+from routewise.rag.embeddings import BaseEmbedder, build_embedder
+from routewise.rag.ingestion import ingest_compliance_documents
+from routewise.rag.retriever import ComplianceRetriever
+from routewise.rag.vector_store import DocumentStore, build_document_store
+from routewise.storage.conversation_repo import ConversationRepository
+from routewise.storage.database import DatabaseManager
+from routewise.storage.shipment_repo import ShipmentRepository
+from routewise.tools.compliance_tool import ComplianceRAGTool
+from routewise.tools.shipment_tool import ShipmentTool
+from routewise.tools.weather_tool import WeatherTool
+from routewise.tools.web_search_tool import WebSearchTool
+
+logger = get_logger("routewise.api.dependencies")
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    db: DatabaseManager
+    shipment_repo: ShipmentRepository
+    conversation_repo: ConversationRepository
+    embedder: BaseEmbedder
+    doc_store: DocumentStore
+    retriever: ComplianceRetriever
+    semantic_cache: SemanticCache
+    hitl_queue: HitlReviewQueue
+    llm_gateway: LLMGateway
+    orchestrator: RouteWiseOrchestrator
+    langsmith_enabled: bool
+
+
+def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
+    cfg = settings or get_settings()
+    configure_logging(cfg.log_level)
+    langsmith_enabled = configure_langsmith(cfg)
+
+    db = DatabaseManager(cfg)
+    db.init_schema()
+    shipment_repo = ShipmentRepository(db)
+    conversation_repo = ConversationRepository(db)
+
+    # Auto-seed fictional shipments on first local run if shipments table is empty
+    if auto_bootstrap:
+        ok, details = db.health_check()
+        if ok and "shipments_loaded=0" in details and cfg.sample_shipments_path.exists():
+            logger.info("Bootstrapping empty database with fictional sample shipments...")
+            shipment_repo.seed_from_json(cfg.sample_shipments_path)
+
+    embedder = build_embedder(cfg)
+    doc_store = build_document_store(cfg)
+
+    # Auto-ingest fictional compliance PDFs on first local run if index is empty
+    if auto_bootstrap and doc_store.count() == 0:
+        if not list(cfg.compliance_docs_dir.glob("*.pdf")):
+            try:
+                from scripts.generate_sample_docs import generate_all_sample_docs
+
+                generate_all_sample_docs(cfg.compliance_docs_dir)
+            except Exception as exc:
+                logger.warning("Could not auto-generate sample PDFs: %s", exc)
+        if list(cfg.compliance_docs_dir.glob("*.pdf")):
+            logger.info("Bootstrapping empty vector store with fictional compliance PDFs...")
+            ingest_compliance_documents(cfg.compliance_docs_dir, embedder, doc_store, cfg)
+
+    retriever = ComplianceRetriever(embedder=embedder, store=doc_store, settings=cfg)
+    semantic_cache = SemanticCache(embedder=embedder, settings=cfg)
+    hitl_queue = HitlReviewQueue(db=db, settings=cfg)
+    llm_gateway = LLMGateway(settings=cfg)
+
+    orchestrator = RouteWiseOrchestrator(
+        settings=cfg,
+        shipment_tool=ShipmentTool(shipment_repo),
+        compliance_tool=ComplianceRAGTool(retriever),
+        weather_tool=WeatherTool(cfg),
+        web_search_tool=WebSearchTool(cfg),
+        conversation_repo=conversation_repo,
+        semantic_cache=semantic_cache,
+        hitl_queue=hitl_queue,
+        llm_gateway=llm_gateway,
+    )
+
+    return AppContainer(
+        settings=cfg,
+        db=db,
+        shipment_repo=shipment_repo,
+        conversation_repo=conversation_repo,
+        embedder=embedder,
+        doc_store=doc_store,
+        retriever=retriever,
+        semantic_cache=semantic_cache,
+        hitl_queue=hitl_queue,
+        llm_gateway=llm_gateway,
+        orchestrator=orchestrator,
+        langsmith_enabled=langsmith_enabled,
+    )

@@ -1,0 +1,215 @@
+"""Database connection manager for PostgreSQL (primary) and SQLite (zero-Docker fallback).
+
+Read-only enforcement design:
+- In PostgreSQL mode:
+  * Write/admin operations use `DATABASE_URL` (`routewise_app`).
+  * The Shipment Tool uses `SHIPMENT_READONLY_DATABASE_URL` (`routewise_readonly`),
+    whose role has ONLY `GRANT SELECT ON TABLE shipments` and
+    `default_transaction_read_only = on` (configured in `docker/postgres/init.sql`).
+- In SQLite mode:
+  * Read-only connections open with URI `?mode=ro` and execute `PRAGMA query_only = ON`,
+    so the SQLite engine itself rejects any INSERT/UPDATE/DELETE/DDL statement.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from routewise.config import Settings
+from routewise.observability.logging_config import get_logger
+
+logger = get_logger("routewise.storage.database")
+
+SQLITE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS shipments (
+    shipment_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    origin_port TEXT NOT NULL,
+    origin_country TEXT NOT NULL,
+    destination_port TEXT NOT NULL,
+    destination_country TEXT NOT NULL,
+    carrier TEXT NOT NULL,
+    vessel_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    eta_utc TEXT NOT NULL,
+    cargo_description TEXT NOT NULL,
+    hs_code TEXT NOT NULL,
+    incoterms TEXT NOT NULL,
+    cargo_value_usd REAL NOT NULL,
+    is_hazmat INTEGER NOT NULL DEFAULT 0,
+    hazmat_class TEXT,
+    customs_status TEXT NOT NULL,
+    risk_notes TEXT,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_shipments_tenant ON shipments (tenant_id);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_tenant_user ON conversations (tenant_id, user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_conv_messages_conv ON conversation_messages (conversation_id, message_id);
+
+CREATE TABLE IF NOT EXISTS agent_state_snapshots (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS hitl_review_queue (
+    review_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    draft_answer TEXT NOT NULL,
+    risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW' CHECK (status IN ('PENDING_REVIEW', 'APPROVED', 'REJECTED')),
+    reviewer_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+"""
+
+
+class DatabaseManager:
+    """Thin abstraction over psycopg (PostgreSQL) and sqlite3 (local fallback)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.backend = settings.storage_backend
+        self.sqlite_path: Path = settings.resolved_sqlite_path()
+        if self.backend == "sqlite":
+            self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def placeholder(self) -> str:
+        """Parameter placeholder: `%s` for psycopg, `?` for sqlite3."""
+        return "%s" if self.backend == "postgresql" else "?"
+
+    def adapt_sql(self, sql: str) -> str:
+        """Convert `%s` placeholders to `?` when running on SQLite."""
+        if self.backend == "sqlite":
+            return sql.replace("%s", "?")
+        return sql
+
+    def init_schema(self) -> None:
+        """Initialize tables for SQLite; for PostgreSQL, verify connection (init.sql creates schema)."""
+        if self.backend == "sqlite":
+            with self.write_connection() as conn:
+                conn.executescript(SQLITE_SCHEMA_SQL)
+                conn.commit()
+            logger.info("Initialized SQLite schema at %s", self.sqlite_path)
+        else:
+            # Verify Postgres connectivity; docker/postgres/init.sql creates roles & tables.
+            with self.write_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+            logger.info("Verified PostgreSQL connection.")
+
+    @contextmanager
+    def write_connection(self) -> Iterator[Any]:
+        """Read-write connection for conversations, agent state, HITL queue, and data seeding."""
+        if self.backend == "postgresql":
+            import psycopg
+            from psycopg.rows import dict_row
+
+            conn = psycopg.connect(self.settings.database_url, row_factory=dict_row)
+            try:
+                yield conn
+            finally:
+                conn.close()
+        else:
+            conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            try:
+                yield conn
+            finally:
+                conn.close()
+
+    @contextmanager
+    def readonly_shipment_connection(self) -> Iterator[Any]:
+        """Database-enforced READ-ONLY connection exclusively for the Shipment Tool."""
+        if self.backend == "postgresql":
+            import psycopg
+            from psycopg.rows import dict_row
+
+            conn = psycopg.connect(
+                self.settings.shipment_readonly_database_url,
+                row_factory=dict_row,
+            )
+            try:
+                yield conn
+            finally:
+                conn.close()
+        else:
+            uri = f"file:{self.sqlite_path.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            try:
+                yield conn
+            finally:
+                conn.close()
+
+    def execute_fetchall(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        query = self.adapt_sql(sql)
+        if self.backend == "postgresql":
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                return [dict(r) for r in cur.fetchall()]
+        cur = conn.execute(query, params)
+        return [dict(r) for r in cur.fetchall()]
+
+    def execute_fetchone(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        query = self.adapt_sql(sql)
+        if self.backend == "postgresql":
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                row = cur.fetchone()
+                return dict(row) if row else None
+        cur = conn.execute(query, params)
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def execute_write(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
+        query = self.adapt_sql(sql)
+        if self.backend == "postgresql":
+            with conn.cursor() as cur:
+                cur.execute(query, params)
+                return cur.rowcount
+        cur = conn.execute(query, params)
+        return cur.rowcount
+
+    def health_check(self) -> tuple[bool, str]:
+        try:
+            with self.readonly_shipment_connection() as conn:
+                row = self.execute_fetchone(conn, "SELECT COUNT(*) AS cnt FROM shipments")
+                count = row["cnt"] if row else 0
+            return True, f"Connected ({self.backend}), shipments_loaded={count}"
+        except Exception as exc:
+            return False, f"Unavailable ({self.backend}): {type(exc).__name__}"

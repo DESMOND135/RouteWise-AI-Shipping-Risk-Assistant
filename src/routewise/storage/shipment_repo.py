@@ -1,0 +1,163 @@
+"""Read-only, tenant-scoped shipment repository using predefined parameterized queries.
+
+Why predefined parameterized queries instead of LLM-generated SQL?
+- Trade-off: Predefined parameterized queries cover the high-value shipping workflows
+  (lookup by ID, filter by status/port/hazmat, list tenant shipments) with ZERO risk
+  of SQL injection, syntax hallucinations, or accidental cross-tenant joins.
+- Even if a future extension adds constrained Text-to-SQL, this repository ALSO
+  connects via `readonly_shipment_connection()` (PostgreSQL `routewise_readonly`
+  role or SQLite `?mode=ro` + `PRAGMA query_only = ON`) so the database itself
+  enforces read-only access as defense in depth.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from routewise.observability.logging_config import get_logger
+from routewise.storage.database import DatabaseManager
+
+logger = get_logger("routewise.storage.shipment_repo")
+
+
+def _normalize_shipment(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "shipment_id": row["shipment_id"],
+        "tenant_id": row["tenant_id"],
+        "owner_user_id": row["owner_user_id"],
+        "origin_port": row["origin_port"],
+        "origin_country": row["origin_country"],
+        "destination_port": row["destination_port"],
+        "destination_country": row["destination_country"],
+        "carrier": row["carrier"],
+        "vessel_name": row["vessel_name"],
+        "status": row["status"],
+        "eta_utc": str(row["eta_utc"]),
+        "cargo_description": row["cargo_description"],
+        "hs_code": row["hs_code"],
+        "incoterms": row["incoterms"],
+        "cargo_value_usd": float(row["cargo_value_usd"]),
+        "is_hazmat": bool(row["is_hazmat"]),
+        "hazmat_class": row.get("hazmat_class"),
+        "customs_status": row["customs_status"],
+        "risk_notes": row.get("risk_notes") or "",
+        "is_fictional_sample": True,
+    }
+
+
+class ShipmentRepository:
+    """Tenant-scoped read-only shipment lookups + explicit admin seeding helper."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+
+    def seed_from_json(self, json_path: Path) -> int:
+        """Load clearly labelled fictional shipments using the read-write app connection."""
+        raw = json.loads(json_path.read_text(encoding="utf-8"))
+        records = raw.get("shipments", [])
+        sql = """
+        INSERT INTO shipments (
+            shipment_id, tenant_id, owner_user_id, origin_port, origin_country,
+            destination_port, destination_country, carrier, vessel_name, status,
+            eta_utc, cargo_description, hs_code, incoterms, cargo_value_usd,
+            is_hazmat, hazmat_class, customs_status, risk_notes
+        ) VALUES (
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s
+        )
+        ON CONFLICT (shipment_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            eta_utc = EXCLUDED.eta_utc,
+            customs_status = EXCLUDED.customs_status,
+            risk_notes = EXCLUDED.risk_notes,
+            cargo_value_usd = EXCLUDED.cargo_value_usd
+        """
+        loaded = 0
+        with self.db.write_connection() as conn:
+            for item in records:
+                is_hazmat = (
+                    bool(item["is_hazmat"])
+                    if self.db.backend == "postgresql"
+                    else int(bool(item["is_hazmat"]))
+                )
+                params = (
+                    item["shipment_id"],
+                    item["tenant_id"],
+                    item["owner_user_id"],
+                    item["origin_port"],
+                    item["origin_country"],
+                    item["destination_port"],
+                    item["destination_country"],
+                    item["carrier"],
+                    item["vessel_name"],
+                    item["status"],
+                    item["eta_utc"],
+                    item["cargo_description"],
+                    item["hs_code"],
+                    item["incoterms"],
+                    float(item["cargo_value_usd"]),
+                    is_hazmat,
+                    item.get("hazmat_class"),
+                    item["customs_status"],
+                    item.get("risk_notes", ""),
+                )
+                self.db.execute_write(conn, sql, params)
+                loaded += 1
+            conn.commit()
+        logger.info("Loaded %d fictional shipment records into %s", loaded, self.db.backend)
+        return loaded
+
+    def get_by_id(self, tenant_id: str, shipment_id: str) -> dict[str, Any] | None:
+        """Fetch a single shipment strictly scoped to `tenant_id` via read-only connection."""
+        sql = """
+        SELECT * FROM shipments
+        WHERE tenant_id = %s AND UPPER(shipment_id) = UPPER(%s)
+        """
+        with self.db.readonly_shipment_connection() as conn:
+            row = self.db.execute_fetchone(conn, sql, (tenant_id, shipment_id.strip()))
+        return _normalize_shipment(row) if row else None
+
+    def search_shipments(
+        self,
+        tenant_id: str,
+        status: str | None = None,
+        port: str | None = None,
+        hazmat_only: bool = False,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Parameterized search strictly scoped to `tenant_id` via read-only connection."""
+        clauses = ["tenant_id = %s"]
+        params: list[Any] = [tenant_id]
+
+        if status:
+            clauses.append("UPPER(status) = UPPER(%s)")
+            params.append(status.strip())
+
+        if port:
+            clauses.append("(LOWER(origin_port) LIKE %s OR LOWER(destination_port) LIKE %s)")
+            pattern = f"%{port.strip().lower()}%"
+            params.extend([pattern, pattern])
+
+        if hazmat_only:
+            clauses.append("is_hazmat = %s")
+            params.append(True if self.db.backend == "postgresql" else 1)
+
+        safe_limit = max(1, min(limit, 25))
+        sql = f"""
+        SELECT * FROM shipments
+        WHERE {' AND '.join(clauses)}
+        ORDER BY eta_utc ASC
+        LIMIT %s
+        """
+        params.append(safe_limit)
+
+        with self.db.readonly_shipment_connection() as conn:
+            rows = self.db.execute_fetchall(conn, sql, tuple(params))
+        return [_normalize_shipment(r) for r in rows]
+
+    def list_for_tenant(self, tenant_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        return self.search_shipments(tenant_id=tenant_id, limit=limit)

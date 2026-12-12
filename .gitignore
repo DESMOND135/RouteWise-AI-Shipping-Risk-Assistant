@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+ENV/
+
+# Environment & secrets (never commit real .env files!)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Local prototype data/state generated at runtime
+.routewise_local/
+*.db
+*.sqlite3
+*.sqlite3-journal
+eval/results/*.json
+!eval/results/.gitkeep
+
+# Testing & linting
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# IDEs & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
