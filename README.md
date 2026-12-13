@@ -188,13 +188,14 @@ All active online services use free tiers (verify limits directly, as provider t
 | **Neon** | Persistent PostgreSQL | Free (`0.5 GB` storage, limited compute hours, scales to zero) | https://neon.com/pricing |
 | **Groq** | LLM (`openai/gpt-oss-120b`) | Free tier with rate limits | https://console.groq.com/settings/limits |
 | **LangSmith** | Optional tracing | Free Developer plan (off by default) | https://www.langchain.com/pricing |
-| **Resend** | Optional HITL email (HTTPS) | Free tier (optional; not yet enabled on Render) | https://resend.com/pricing |
+| **Grafana Cloud** | Optional Prometheus metrics & dashboard | Free Forever plan (up to 10,000 active series, no card) | https://grafana.com/pricing/ |
+| **Resend** | HITL email (HTTPS) | Free tier (enabled on Render) | https://resend.com/pricing |
 | **GitHub Actions** | CI/CD | Free for public repositories | https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions |
 
 ### CI/CD & Infrastructure-as-Code
 
 - **Main CI Pipeline ([.github/workflows/ci.yml](.github/workflows/ci.yml)):** Runs automatically on every push/PR with **zero secrets and zero paid APIs**:
-  1. `quality-tests-eval`: Ruff lint, fictional PDF generation, all **55 `pytest` unit & integration tests**, `python -m eval.run_eval`, and uploads `routewise-offline-eval-report` as a workflow artifact.
+  1. `quality-tests-eval`: Ruff lint, fictional PDF generation, all **65 `pytest` unit & integration tests**, `python -m eval.run_eval`, and uploads `routewise-offline-eval-report` as a workflow artifact.
   2. `docker-build`: Builds both `backend` and `frontend` targets of [Dockerfile](Dockerfile) and smoke-tests `GET /health` inside the running backend container.
   3. `terraform-validate`: Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` without AWS credentials.
   - Latest passing run: https://github.com/DESMOND135/RouteWise-AI-Shipping-Risk-Assistant/actions/runs/49102648026 (`commit ccb60ea`).
@@ -203,9 +204,32 @@ All active online services use free tiers (verify limits directly, as provider t
 
 ### Monitoring & Observability
 
-- **Structured Logs ([src/routewise/observability/logging_config.py](src/routewise/observability/logging_config.py)):** JSON logs with `request_id`, tool latencies, cache status, and guardrail events; regex scrubbing strips API keys, passwords, emails, and PII before logging. View online in **Render → Logs** and **Streamlit → Manage app**.
-- **Optional LangSmith Tracing ([src/routewise/observability/tracing.py](src/routewise/observability/tracing.py)):** Disabled by default (`LANGSMITH_TRACING=false`). When enabled with `LANGSMITH_API_KEY`, traces the LangGraph graph and tool calls with PII scrubbing enabled.
-- **Health Endpoint:** `GET /health` reports `ok` or `degraded` per component (`database`, `vector_store`, `semantic_cache`, `llm_gateway`, `local_auth`, `langsmith`).
+RouteWise separates **quantitative service metrics** (Prometheus + Grafana), **deep agent/prompt traces** (LangSmith), **event logs** (structured JSON stdout), and **host/database platform charts**:
+
+1. **What Each Tool Monitors:**
+   - **Prometheus & Grafana ([src/routewise/observability/metrics.py](src/routewise/observability/metrics.py), [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json)):** Tracks API request volume (`routewise_http_requests_total`), response-time histograms (`routewise_http_request_duration_seconds`), `4xx`/`5xx` error rates (`routewise_http_errors_total`), tool executions & failures (`routewise_tool_calls_total`, `routewise_tool_duration_seconds`), semantic cache hits/misses/bypasses (`routewise_cache_events_total`), guardrail blocks (`routewise_guardrail_blocks_total`), HITL review events (`routewise_hitl_reviews_total`), and **verified LLM input/output token counts** (`routewise_llm_tokens_total`, recorded only when the provider returns authoritative `usage_metadata`; dollar cost is intentionally omitted because Groq runs on a `$0` free tier without per-response billing metadata).
+   - **LangSmith ([src/routewise/observability/tracing.py](src/routewise/observability/tracing.py)):** Optional per-request step-by-step traces of the LangGraph nodes, tool inputs/outputs, and LLM calls (with PII/secret scrubbing via `build_langsmith_anonymizer()`).
+   - **Structured JSON Logs ([src/routewise/observability/logging_config.py](src/routewise/observability/logging_config.py)):** Single-line JSON logs on stdout with automatic secret/PII scrubbing (`Render → Logs` and `Streamlit → Manage app`).
+   - **Health Check (`GET /health`):** Live status (`ok` / `degraded` / `disabled`) for `database`, `vector_store`, `semantic_cache`, `llm_gateway`, `local_auth`, `langsmith`, and `metrics`.
+
+2. **How Monitoring Data Flows & Security:**
+   - Metric labels use **only bounded, low-cardinality operational categories** (normalized FastAPI route templates such as `/api/v1/conversations/{conversation_id}`, `/unmatched` for unknown 404 paths, HTTP method/status, and tool names) — **never** user IDs, conversation IDs, shipment IDs, prompts, or secrets.
+   - **`GET /metrics` is strictly protected** (never exposed publicly): it requires either a dedicated `METRICS_BEARER_TOKEN` (`Bearer` or HTTP Basic Auth) or a verified `admin` JWT (`401` unauthenticated, `403` for ordinary users and non-admin reviewers).
+   - **Outbound HTTPS Push to Grafana Cloud Free (`GrafanaCloudMetricsPusher`):** Because Render Free sleeps after 15 minutes of inactivity (and external scraping would keep it awake 24/7), FastAPI pushes registered Prometheus samples over outbound HTTPS (`POST <GRAFANA_CLOUD_PUSH_URL>` using Influx Line Protocol with field `value` so Grafana Cloud Mimir preserves exact Prometheus metric names) every `30s` and right after chat completions when configured.
+
+3. **How to Connect & Open the Grafana Cloud Free Dashboard (No Credit Card):**
+   - Sign up for **Grafana Cloud Free** at https://grafana.com/auth/sign-up/create-user → open **My Account → Prometheus → Details** to note your **Prometheus Host URL** and **Instance / User ID**, and generate an **Access Policy Token** with `metrics:write` scope.
+   - In **Render → `routewise-ai-backend` → Environment**, set (directly in Render, never in Git):
+     - `GRAFANA_CLOUD_PUSH_URL` = `https://<your-prometheus-host>.grafana.net/api/v1/push/influx/write`
+     - `GRAFANA_CLOUD_INSTANCE_ID` = `<your-numeric-instance-id>`
+     - `GRAFANA_CLOUD_API_TOKEN` = `<your-glc-token>`
+   - Open your Grafana Cloud instance (`https://<your-stack>.grafana.net`) → **Dashboards → New → Import** → upload [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json) → select your built-in `grafanacloud-*-prom` Prometheus data source → click **Import**.
+
+4. **Platform Metrics on Free Plans (Honest Limitations & Where to View Them Instead):**
+   - **Render CPU & Memory:** **Not connected to Grafana** — Render's OpenTelemetry *Metrics Stream* requires a paid Render Pro/Organization workspace. View live CPU and memory charts for free inside **Render Dashboard → `routewise-ai-backend` → Metrics**.
+   - **Neon PostgreSQL Metrics:** **Not connected to Grafana** — Neon's external OTel/Datadog export requires a paid Neon Scale+ plan. View connection, compute, and storage charts for free inside **Neon Console → `routewise-ai` → Monitoring**.
+   - **Streamlit Community Cloud Frontend:** **Not connected to Grafana** — Streamlit Community Cloud does not expose Prometheus/OTel metrics. View container logs and viewer analytics inside **Streamlit Cloud → Manage app**.
+   - **Implemented & tested vs. pending your setup:** FastAPI Prometheus instrumentation, protected `GET /metrics`, verified LLM token extraction, `GrafanaCloudMetricsPusher`, and the 9-panel dashboard JSON are implemented and tested; live Grafana Cloud ingestion starts once you enter your own free Grafana Cloud credentials in Render Environment.
 
 ### Evaluation Results (Measured — Fictional Dairy Dataset)
 
@@ -281,7 +305,6 @@ ROUTEWISE/
 ├── requirements-backend.txt                    # Full FastAPI backend runtime dependencies (Docker / Render)
 ├── requirements-dev.txt                        # Local development, CI, Pytest, Ruff, and RAGAS dependencies
 ├── .env.example                                # Placeholder-only environment template (never contains real secrets)
-├── .gitignore                                  # Excludes .env, .routewise_local/, .venv/, and Terraform state
 ├── .gitignore                                  # Excludes .env, local_credentials/, .routewise_local/, .venv/, Terraform state
 ├── .streamlit/
 │   └── config.toml                             # Minimal visitor toolbar (toolbarMode="minimal", showErrorDetails="none")
@@ -300,6 +323,8 @@ ROUTEWISE/
 │       ├── FICTIONAL_Reefer_Failure_and_Storm_Contingency_SOP_2026.pdf # Fictional compressor fault & storm escalation SOP
 │       └── FICTIONAL_Dairy_Quality_and_Human_Review_Policy_2026.pdf  # Fictional HITL triggers & notification policy
 ├── docker/
+│   ├── grafana/
+│   │   └── routewise_dashboard.json            # Importable 9-panel Grafana Cloud / local Prometheus dashboard
 │   ├── litellm_config.yaml                     # Optional LiteLLM proxy config (Groq & Ollama model routing)
 │   └── postgres/
 │       └── init.sql                            # Local PostgreSQL schema + read-only `routewise_readonly` role
@@ -331,6 +356,7 @@ ROUTEWISE/
 │       │   └── weather_mcp_server.py           # Local stdio FastMCP weather server returning mock port forecasts
 │       ├── observability/
 │       │   ├── logging_config.py               # Structured JSON logger with automatic secret & PII regex scrubbing
+│       │   ├── metrics.py                      # Protected Prometheus metrics & Grafana Cloud Free HTTPS push exporter
 │       │   └── tracing.py                      # Optional anonymized LangSmith tracing integration
 │       ├── rag/
 │       │   ├── embeddings.py                   # Zero-download 384-d HashingEmbedder + optional local embedders
@@ -365,6 +391,7 @@ ROUTEWISE/
 │   ├── test_groq_and_langsmith.py              # Groq tool calling, 429 fallback, streaming & LangSmith PII scrubbing tests
 │   ├── test_guardrails.py                      # Prompt injection, SQL-write blocking, PII redaction & cached output tests
 │   ├── test_hitl_workflow.py                   # Token-protected HITL approve/reject, replay 409 & email failure tests
+│   ├── test_observability_metrics.py           # Protected /metrics auth, counters/histograms, Grafana pusher & dashboard JSON tests
 │   ├── test_rag_pipeline.py                    # PDF extraction, hybrid retrieval citations & out-of-scope refusal tests
 │   ├── test_semantic_cache.py                  # Semantic cache tenant/user isolation, TTL expiry & invalidation tests
 │   ├── test_storage_and_shipments.py           # DB-level read-only enforcement, tenant isolation & dairy schema tests
@@ -404,13 +431,14 @@ ROUTEWISE/
 - [src/routewise/cache/semantic_cache.py](src/routewise/cache/semantic_cache.py) — Tenant/user-isolated semantic cache (in-memory and optional Redis Stack) with TTL expiry and shipment-ID invalidation.
 - [src/routewise/security/guardrails.py](src/routewise/security/guardrails.py) — Input validation, prompt-injection / SQL-write / cross-user privacy blocking, and PII/secret redaction on both fresh and cached outputs.
 - [src/routewise/hitl/](src/routewise/hitl/) — Dairy cold-chain escalation triggers, SHA-256 token-protected review queue (`review_queue.py`), and sanitized email notifier (`notifier.py`: simulated, Gmail SMTP, Resend HTTPS).
-- [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging (`logging_config.py`) and optional anonymized LangSmith tracing (`tracing.py`).
+- [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging (`logging_config.py`), protected Prometheus metrics + optional Grafana Cloud HTTPS pusher (`metrics.py`), and optional anonymized LangSmith tracing (`tracing.py`).
+- [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json) — Importable 9-panel Grafana dashboard covering API requests, latency, error rates, tool executions, semantic cache, guardrails, HITL reviews, and verified LLM token counts.
 - [scripts/](scripts/) — Helper CLIs to generate fictional dairy PDFs, seed shipments, ingest RAG documents, run the 21-point live smoke test, and send a test reviewer email.
 - [eval/](eval/) — Fictional dairy benchmark dataset (`eval_dataset.json`), `metrics.py` (EM/F1/ANLS), `run_eval.py` (offline), `run_ragas.py` (RAGAS), and saved `results/`.
-- [tests/](tests/) — 61 unit and integration tests across 11 test modules covering auth, RBAC, 4-user isolation, guardrails, RAG, caching, HITL, LLM fallback, and FastAPI/Streamlit flows.
+- [tests/](tests/) — 65 unit and integration tests across 12 test modules covering auth, RBAC, 4-user isolation, guardrails, observability metrics, RAG, caching, HITL, LLM fallback, and FastAPI/Streamlit flows.
 - [infra/terraform/](infra/terraform/) — Validated, undeployed modular AWS production IaC with cost and prerequisite documentation.
 - [docker-compose.yml](docker-compose.yml) & [docker/](docker/) — Optional local PostgreSQL (`init.sql` with `routewise_readonly`), Redis Stack, Weaviate, and LiteLLM proxy configuration.
 
 ### Project Overview and Architecture Summary
 
-RouteWise AI is an online maritime dairy-shipping risk assistant for refrigerated sea-freight operations. A Streamlit frontend sends HS256 JWT-authenticated requests to a FastAPI backend, which validates inputs (blocking prompt-injection, cross-user privacy probes, and shipment write/delete requests before touching the cache or LLM), checks a tenant- and user-scoped in-memory semantic cache, and runs a single LangGraph orchestrator across read-only PostgreSQL shipment queries, an in-container hybrid RAG index over compliance PDFs with page citations, and marine weather and web-advisory tools. During streaming (`POST /api/v1/chat/stream`), Groq (`openai/gpt-oss-120b`) tokens are streamed live to the browser over Server-Sent Events with per-chunk PII scrubbing as they are displayed; once generation completes, the full-answer output guardrail runs on the assembled response before finalizing the `complete` event, persisting conversations and agent state to Neon PostgreSQL, or caching the result (while high-risk cold-chain assessments create a role- and token-protected Human-in-the-Loop review item with Resend HTTPS email alerts). The current live deployment runs on free tiers (Streamlit Community Cloud, Render, Neon, Groq, Resend) with GitHub Actions CI (61 unit/integration tests, offline evaluation, Docker builds, and Terraform validation) plus a completed 5-case RAGAS evaluation. All shipment records and compliance PDFs are fictional sample data, weather and web search run in mock mode by default, and enterprise SSO/MFA, managed Redis with CDC invalidation, live commercial weather/search feeds, rate limiting, alerting, load testing, and deployment of the validated AWS Terraform IaC remain planned improvements for a future production rollout.
+RouteWise AI is an online maritime dairy-shipping risk assistant for refrigerated sea-freight operations. A Streamlit frontend sends HS256 JWT-authenticated requests to a FastAPI backend, which validates inputs (blocking prompt-injection, cross-user privacy probes, and shipment write/delete requests before touching the cache or LLM), checks a tenant- and user-scoped in-memory semantic cache, and runs a single LangGraph orchestrator across read-only PostgreSQL shipment queries, an in-container hybrid RAG index over compliance PDFs with page citations, and marine weather and web-advisory tools. During streaming (`POST /api/v1/chat/stream`), Groq (`openai/gpt-oss-120b`) tokens are streamed live to the browser over Server-Sent Events with per-chunk PII scrubbing as they are displayed; once generation completes, the full-answer output guardrail runs on the assembled response before finalizing the `complete` event, persisting conversations and agent state to Neon PostgreSQL, or caching the result (while high-risk cold-chain assessments create a role- and token-protected Human-in-the-Loop review item with Resend HTTPS email alerts). The current live deployment runs on free tiers (Streamlit Community Cloud, Render, Neon, Groq, Resend) with GitHub Actions CI (65 unit/integration tests, offline evaluation, Docker builds, and Terraform validation) plus a completed 5-case RAGAS evaluation. All shipment records and compliance PDFs are fictional sample data, weather and web search run in mock mode by default, and enterprise SSO/MFA, managed Redis with CDC invalidation, live commercial weather/search feeds, rate limiting, alerting, load testing, and deployment of the validated AWS Terraform IaC remain planned improvements for a future production rollout.

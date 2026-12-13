@@ -23,6 +23,7 @@ from typing import Any
 
 from routewise.config import Settings
 from routewise.hitl.notifier import ReviewEmailNotifier
+from routewise.observability.metrics import record_hitl_event
 from routewise.schemas import HitlReviewItem, HitlReviewStatusPublic, HitlReviewSummary
 from routewise.storage.database import DatabaseManager
 
@@ -174,6 +175,7 @@ class HitlReviewQueue:
                 ),
             )
             conn.commit()
+        record_hitl_event("created")
 
         return HitlReviewSummary(
             requires_review=True,
@@ -330,6 +332,7 @@ class HitlReviewQueue:
                 (decision, reviewer_note, decided_by, now, now, review_id, tenant_id),
             )
             conn.commit()
+            record_hitl_event("approved" if decision == "APPROVED" else "rejected")
             updated_row = self.db.execute_fetchone(
                 conn,
                 "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",

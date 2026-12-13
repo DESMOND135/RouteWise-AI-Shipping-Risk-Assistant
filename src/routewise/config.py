@@ -105,6 +105,14 @@ class Settings(BaseSettings):
     langsmith_hide_inputs: bool = False
     langsmith_hide_outputs: bool = False
 
+    # Prometheus metrics & optional Grafana Cloud Free HTTPS push
+    metrics_enabled: bool = True
+    metrics_bearer_token: str = ""
+    grafana_cloud_push_url: str = ""
+    grafana_cloud_instance_id: str = ""
+    grafana_cloud_api_token: str = ""
+    grafana_push_interval_seconds: int = Field(default=30, ge=5, le=300)
+
     # Human-in-the-loop thresholds & reviewer email notification
     hitl_high_value_usd: float = 250000.0
     hitl_min_rag_confidence: float = 0.30

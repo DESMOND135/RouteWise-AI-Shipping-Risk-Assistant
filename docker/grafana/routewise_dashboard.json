@@ -1,0 +1,185 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Grafana Cloud Hosted Prometheus (grafanacloud-*-prom) or local Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": { "list": [] },
+  "description": "RouteWise AI — FastAPI API traffic, latency, error rate, LangGraph tool executions, semantic cache, guardrails, HITL reviews, and verified Groq LLM token usage.",
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Total HTTP API Requests",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(routewise_http_requests_total)", "legendFormat": "Requests", "refId": "A" }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "title": "Total HTTP 4xx / 5xx Errors",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(routewise_http_errors_total) or vector(0)", "legendFormat": "Errors", "refId": "A" }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "title": "Semantic Cache Hit Ratio",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "100 * (sum(routewise_cache_events_total{result=\"HIT\"}) or vector(0)) / clamp_min((sum(routewise_cache_events_total{result=~\"HIT|MISS\"}) or vector(0)), 1)",
+          "legendFormat": "Hit %",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "title": "Verified LLM Tokens (Input + Output)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(routewise_llm_tokens_total) or vector(0)", "legendFormat": "Tokens", "refId": "A" }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "title": "API Requests by Route & Status Code",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (route, status_code) (routewise_http_requests_total)",
+          "legendFormat": "{{route}} ({{status_code}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "title": "API Response Latency (p50, p95 & Avg)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(routewise_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 (5m rate)",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(routewise_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50 (5m rate)",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(routewise_http_request_duration_seconds_sum) / clamp_min(sum(routewise_http_request_duration_seconds_count), 1)",
+          "legendFormat": " cumulative avg",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "title": "Agent Tool Calls & Failures",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (tool_name, status, is_mock) (routewise_tool_calls_total)",
+          "legendFormat": "{{tool_name}} [{{status}}, mock={{is_mock}}]",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "title": "Semantic Cache, Guardrail Blocks & HITL Reviews",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (result) (routewise_cache_events_total)",
+          "legendFormat": "cache: {{result}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (stage) (routewise_guardrail_blocks_total)",
+          "legendFormat": "guardrail_block: {{stage}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (action) (routewise_hitl_reviews_total)",
+          "legendFormat": "hitl: {{action}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 20 },
+      "id": 9,
+      "title": "Verified LLM Token Usage by Type & Model",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (provider, model, token_type) (routewise_llm_tokens_total)",
+          "legendFormat": "{{provider}}:{{model}} ({{token_type}})",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["routewise-ai", "fastapi", "langgraph"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus Data Source",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "RouteWise AI — Observability Dashboard",
+  "uid": "routewise-ai-observability",
+  "version": 1
+}

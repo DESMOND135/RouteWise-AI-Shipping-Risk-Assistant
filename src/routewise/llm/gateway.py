@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from routewise.config import Settings
 from routewise.observability.logging_config import get_logger
+from routewise.observability.metrics import extract_and_record_llm_usage
 
 logger = get_logger("routewise.llm.gateway")
 
@@ -153,6 +154,7 @@ class LLMGateway:
                 max_tokens=self.settings.llm_max_tokens,
                 timeout=self.settings.llm_timeout_seconds,
                 max_retries=1,
+                stream_usage=True,
             )
         except Exception as exc:
             self.fallback_reason = f"ChatOpenAI init error ({type(exc).__name__})"
@@ -205,6 +207,7 @@ class LLMGateway:
         resp = bound.invoke(
             [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
         )
+        extract_and_record_llm_usage(self.provider, self.model_name, resp)
         raw_calls = getattr(resp, "tool_calls", None) or []
         plan: list[dict[str, Any]] = []
         for tc in raw_calls[: self.settings.max_agent_steps]:
@@ -350,6 +353,7 @@ class LLMGateway:
         messages = self._build_synthesis_messages(question, conversation_summary, tool_context)
         try:
             resp = self._chat_model.invoke(messages)
+            extract_and_record_llm_usage(self.provider, self.model_name, resp)
             text = str(getattr(resp, "content", "") or "").strip()
             return text or None
         except Exception as exc:
@@ -370,6 +374,7 @@ class LLMGateway:
             return
         messages = self._build_synthesis_messages(question, conversation_summary, tool_context)
         for chunk in self._chat_model.stream(messages):
+            extract_and_record_llm_usage(self.provider, self.model_name, chunk)
             piece = getattr(chunk, "content", "")
             if isinstance(piece, str) and piece:
                 yield piece

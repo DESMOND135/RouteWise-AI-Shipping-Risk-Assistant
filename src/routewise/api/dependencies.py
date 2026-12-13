@@ -11,6 +11,7 @@ from routewise.config import Settings, get_settings
 from routewise.hitl.review_queue import HitlReviewQueue
 from routewise.llm.gateway import LLMGateway
 from routewise.observability.logging_config import configure_logging, get_logger
+from routewise.observability.metrics import GrafanaCloudMetricsPusher
 from routewise.observability.tracing import configure_langsmith
 from routewise.rag.embeddings import BaseEmbedder, build_embedder
 from routewise.rag.ingestion import ingest_compliance_documents
@@ -42,6 +43,7 @@ class AppContainer:
     llm_gateway: LLMGateway
     orchestrator: RouteWiseOrchestrator
     langsmith_enabled: bool
+    metrics_pusher: GrafanaCloudMetricsPusher
 
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
@@ -96,6 +98,8 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         llm_gateway=llm_gateway,
     )
 
+    metrics_pusher = GrafanaCloudMetricsPusher(cfg)
+
     return AppContainer(
         settings=cfg,
         db=db,
@@ -110,4 +114,5 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         llm_gateway=llm_gateway,
         orchestrator=orchestrator,
         langsmith_enabled=langsmith_enabled,
+        metrics_pusher=metrics_pusher,
     )

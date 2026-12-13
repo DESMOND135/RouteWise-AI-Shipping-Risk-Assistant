@@ -16,14 +16,17 @@ Authentication & Isolation Design (Local Development):
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import json
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from routewise import __version__
 from routewise.api.dependencies import AppContainer, build_container
@@ -35,6 +38,10 @@ from routewise.auth.local_auth import (
 from routewise.config import Settings
 from routewise.hitl.review_queue import ReviewAlreadyDecidedError, ReviewAuthorizationError
 from routewise.observability.logging_config import get_logger
+from routewise.observability.metrics import (
+    record_http_request,
+    render_prometheus_text,
+)
 from routewise.schemas import (
     AuthUserResponse,
     ChatRequest,
@@ -72,8 +79,13 @@ def _extract_session_token(request: Request) -> str | None:
 def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.container = build_container(settings=settings, auto_bootstrap=auto_bootstrap)
-        yield
+        container = build_container(settings=settings, auto_bootstrap=auto_bootstrap)
+        app.state.container = container
+        container.metrics_pusher.start()
+        try:
+            yield
+        finally:
+            container.metrics_pusher.stop()
 
     app = FastAPI(
         title="RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant",
@@ -99,6 +111,24 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
 
     def _container(request: Request) -> AppContainer:
         return request.app.state.container
+
+    @app.middleware("http")
+    async def prometheus_http_metrics_middleware(request: Request, call_next):
+        t0 = time.perf_counter()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            route_obj = request.scope.get("route")
+            route_template = getattr(route_obj, "path", None) or "/unmatched"
+            record_http_request(
+                method=request.method,
+                route=route_template,
+                status_code=status_code,
+                duration_seconds=time.perf_counter() - t0,
+            )
 
     def _require_verified_session(
         request: Request,
@@ -264,6 +294,15 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 backend="langsmith",
                 details="Enabled" if c.langsmith_enabled else "Disabled (optional)",
             ),
+            "metrics": ComponentHealth(
+                status=(
+                    "disabled"
+                    if not c.settings.metrics_enabled
+                    else ("ok" if c.metrics_pusher.health_summary()[0] else "degraded")
+                ),
+                backend="prometheus",
+                details=c.metrics_pusher.health_summary()[1],
+            ),
         }
         overall = "ok" if (db_ok and vs_ok and cache_ok and llm_ok) else "degraded"
         return HealthResponse(
@@ -274,6 +313,51 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             components=components,
         )
 
+    @app.get("/metrics", tags=["system"], include_in_schema=False)
+    async def protected_prometheus_metrics(request: Request) -> Response:
+        """Protected Prometheus metrics endpoint (NEVER exposed unauthenticated).
+
+        Accepts either:
+        1. `METRICS_BEARER_TOKEN` (via `Authorization: Bearer <token>` or HTTP Basic Auth password), OR
+        2. A verified JWT belonging to an `admin` user.
+        """
+        c = _container(request)
+        if not c.settings.metrics_enabled:
+            raise HTTPException(status_code=404, detail="Metrics endpoint is disabled.")
+
+        expected_scrape = (c.settings.metrics_bearer_token or "").strip()
+        scrape_configured = bool(
+            expected_scrape
+            and not expected_scrape.lower().startswith(("your_", "change_me", "placeholder"))
+        )
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+
+        authorized_by_scrape_token = False
+        if scrape_configured and auth_hdr:
+            if auth_hdr.lower().startswith("bearer "):
+                candidate = auth_hdr[7:].strip()
+                if hmac.compare_digest(candidate, expected_scrape):
+                    authorized_by_scrape_token = True
+            elif auth_hdr.lower().startswith("basic "):
+                try:
+                    decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
+                    _, _, basic_pw = decoded.partition(":")
+                    if hmac.compare_digest(basic_pw, expected_scrape):
+                        authorized_by_scrape_token = True
+                except Exception:
+                    authorized_by_scrape_token = False
+
+        if not authorized_by_scrape_token:
+            sess = _require_reviewer_session(request)
+            if sess.role != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: administrator authorization is required for /metrics.",
+                )
+
+        body_bytes, content_type = render_prometheus_text()
+        return Response(content=body_bytes, media_type=content_type)
+
     # ------------------------------------------------------------------
     # Chat endpoints (authoritatively bound to verified session identity)
     # ------------------------------------------------------------------
@@ -282,7 +366,9 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         c = _container(request)
         t_id, u_id = _require_verified_session(request, payload.tenant_id, payload.user_id)
         bound_payload = payload.model_copy(update={"tenant_id": t_id, "user_id": u_id})
-        return await asyncio.to_thread(c.orchestrator.run, bound_payload)
+        resp = await asyncio.to_thread(c.orchestrator.run, bound_payload)
+        c.metrics_pusher.nudge()
+        return resp
 
     @app.post("/api/v1/chat/stream", tags=["chat"])
     async def chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
@@ -314,6 +400,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                         ),
                     )
                 finally:
+                    c.metrics_pusher.nudge()
                     loop.call_soon_threadsafe(queue.put_nowait, None)
 
             producer_task = asyncio.create_task(asyncio.to_thread(_producer))

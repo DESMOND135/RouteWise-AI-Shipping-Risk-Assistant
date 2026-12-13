@@ -37,6 +37,11 @@ from routewise.config import Settings
 from routewise.hitl.review_queue import HitlReviewQueue
 from routewise.llm.gateway import LLMGateway
 from routewise.observability.logging_config import get_logger
+from routewise.observability.metrics import (
+    record_cache_event,
+    record_guardrail_block,
+    record_tool_call,
+)
 from routewise.observability.tracing import langsmith_run_context, trace_span
 from routewise.schemas import (
     ChatRequest,
@@ -286,6 +291,8 @@ class RouteWiseOrchestrator:
             has_prior_turns=bool(state.get("has_prior_turns", False)),
         )
         if not res.allowed:
+            record_guardrail_block("input")
+            record_cache_event("DISABLED")
             mentioned_ids = [m.upper() for m in _SHIPMENT_ID_RE.findall(res.sanitized_text)]
             logger.warning(
                 "Input blocked by guardrails: flags=%s",
@@ -322,6 +329,7 @@ class RouteWiseOrchestrator:
             has_prior_turns=state.get("has_prior_turns", False),
             bypass_requested=state.get("bypass_cache", False),
         )
+        record_cache_event(lookup.status)
         if lookup.hit and lookup.payload:
             payload = lookup.payload
             return {
@@ -730,6 +738,7 @@ class RouteWiseOrchestrator:
                     raise ValueError(f"Unknown tool: {tool_name}")
 
             duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            record_tool_call(tool_name, "ok", is_mock, duration_ms)
             trace_obj = ToolCallTrace(
                 tool_name=tool_name,
                 arguments=tool_args,
@@ -754,6 +763,7 @@ class RouteWiseOrchestrator:
 
         except FuturesTimeoutError:
             duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            record_tool_call(tool_name, "timeout", True, duration_ms)
             errors.append(f"{tool_name}:timeout")
             traces.append(
                 ToolCallTrace(
@@ -772,6 +782,7 @@ class RouteWiseOrchestrator:
             )
         except Exception as exc:
             duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            record_tool_call(tool_name, "error", True, duration_ms)
             errors.append(f"{tool_name}:{type(exc).__name__}")
             traces.append(
                 ToolCallTrace(
@@ -965,6 +976,8 @@ class RouteWiseOrchestrator:
         """Runs output guardrails on BOTH freshly generated AND cached answers."""
         candidate = state.get("draft_answer") or state.get("final_answer") or ""
         out_check = check_output(candidate, tenant_id=state["tenant_id"])
+        if out_check.blocked:
+            record_guardrail_block("output")
         return {
             "final_answer": out_check.safe_text,
             "output_flags": out_check.flags,
