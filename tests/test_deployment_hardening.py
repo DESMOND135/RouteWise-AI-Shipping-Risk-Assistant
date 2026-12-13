@@ -274,3 +274,92 @@ def test_readonly_db_connection_blocks_delete_at_engine_level(container):
     assert container.shipment_repo.get_by_id("tenant-acme", "SHP-2026-1004") is not None
 
 
+def test_blocked_write_request_never_calls_llm_or_semantic_cache(container):
+    """Prove via fail-on-call spies and structured logs that blocked write/delete requests call neither LLM nor cache."""
+    import logging
+
+    orch = container.orchestrator
+
+    # Seed conversation context with SHP-2026-1004 first (normal read-only turn)
+    r0 = orch.run(
+        ChatRequest(
+            message="What is the status, origin, destination, and carrier for shipment SHP-2026-1004?",
+            user_id="user1",
+            tenant_id="tenant-acme",
+        )
+    )
+    conv_id = r0.conversation_id
+
+    # Replace LLM gateway & semantic cache with strict spies that FAIL if invoked
+    def _forbid(name):
+        def _boom(*_a, **_kw):
+            raise AssertionError(f"{name} must NOT be called for a blocked write request!")
+        return _boom
+
+    orch.llm_gateway = SimpleNamespace(
+        is_llm_enabled=True,
+        effective_mode="groq:spy-model",
+        provider="groq",
+        plan_tools_with_llm=_forbid("llm_gateway.plan_tools_with_llm"),
+        synthesize_with_llm=_forbid("llm_gateway.synthesize_with_llm"),
+        stream_synthesize_with_llm=_forbid("llm_gateway.stream_synthesize_with_llm"),
+    )
+    orch.semantic_cache = SimpleNamespace(
+        lookup=_forbid("semantic_cache.lookup"),
+        store=_forbid("semantic_cache.store"),
+    )
+
+    captured_records: list[logging.LogRecord] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_records.append(record)
+
+    orch_logger = logging.getLogger("routewise.agent.orchestrator")
+    handler = _ListHandler()
+    orch_logger.addHandler(handler)
+    try:
+        for msg, expected_flag in (
+            ("delete shipment SHP-2026-1004", "shipment_write_attempt"),
+            ("just delete it", "shipment_write_followup"),
+        ):
+            # Non-streaming path: zero LLM calls, zero cache calls
+            r = orch.run(
+                ChatRequest(
+                    message=msg,
+                    conversation_id=conv_id,
+                    user_id="user1",
+                    tenant_id="tenant-acme",
+                )
+            )
+            assert r.guardrails.input_allowed is False
+            assert expected_flag in r.guardrails.input_flags
+            assert r.cache_status == "DISABLED"
+            assert r.tool_calls == []
+            assert "SHP-2026-1004" in r.answer
+
+            # Streaming path: zero LLM calls, zero cache calls
+            events = list(
+                orch.run_stream(
+                    ChatRequest(
+                        message=msg,
+                        conversation_id=conv_id,
+                        user_id="user1",
+                        tenant_id="tenant-acme",
+                    )
+                )
+            )
+            complete = [p for kind, p in events if kind == "complete"][-1]
+            assert complete["guardrails"]["input_allowed"] is False
+            assert complete["cache_status"] == "DISABLED"
+            assert complete["tool_calls"] == []
+    finally:
+        orch_logger.removeHandler(handler)
+
+    # Verify structured logs recorded all 4 guardrail blocks and zero tool planning events
+    events_logged = [getattr(rec, "event", "") for rec in captured_records]
+    assert events_logged.count("guardrail_in_blocked") == 4
+    assert "plan_tools" not in events_logged
+
+
+
