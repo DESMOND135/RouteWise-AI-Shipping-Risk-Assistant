@@ -57,7 +57,11 @@ services:
       - key: LANGSMITH_SCRUB_PII
         value: "true"
       - key: EMAIL_PROVIDER
-        value: simulated # Optional: set to "smtp" + Gmail App Password for real emails
+        value: simulated # Set to "resend" (HTTPS API). Render FREE blocks SMTP ports 25/465/587, so "smtp" will not work here.
+      - key: REVIEWER_EMAIL
+        sync: false # Reviewer address for HITL notifications (with Resend's free onboarding sender it must be your Resend account email)
+      - key: RESEND_API_KEY
+        sync: false # Resend free-plan API key (enter in Render dashboard only)
       - key: FRONTEND_BASE_URL
         sync: false # Set to your Streamlit Community Cloud URL e.g. https://your-app.streamlit.app
       - key: CORS_ALLOW_ORIGIN_REGEX

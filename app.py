@@ -491,26 +491,27 @@ def _render_user_message(content: str, meta: dict[str, Any], msg_key: str) -> No
 
             if email_status == "SENT":
                 delivery_notice = (
-                    "A reviewer email notification was **accepted by the configured SMTP server**. "
+                    "A reviewer email notification was **accepted by the configured email provider** "
+                    "(accepted for delivery; inbox delivery is not confirmed). "
                     "The full response will be shown here once approved."
                 )
             elif email_status == "SIMULATED":
                 delivery_notice = (
-                    "**No real email was sent** — email delivery is currently in local **simulated mode** "
-                    "(`EMAIL_PROVIDER=simulated`). This review is saved in the local Human Review Queue "
+                    "**No real email was sent** — email delivery is in **simulated mode** "
+                    "(`EMAIL_PROVIDER=simulated`). This review is saved in the Human Review Queue "
                     "(and logged in the Simulated Email Outbox under Developer / Admin View). "
-                    "To send real emails, configure `EMAIL_PROVIDER=smtp` and your SMTP credentials in `.env`."
+                    "To send real emails, configure `EMAIL_PROVIDER=resend` (or `smtp` locally) on the server."
                 )
             elif email_status == "FAILED":
                 err_txt = f" (`{email_error}`)" if email_error else ""
                 delivery_notice = (
-                    f"**No email was sent** — SMTP email delivery failed{err_txt}. "
-                    "This review remains safely saved in the local Human Review Queue for manual review."
+                    f"**No email was sent** — email delivery failed{err_txt}. "
+                    "This review remains safely saved in the Human Review Queue for manual review."
                 )
             else:
                 delivery_notice = (
-                    "**No email was sent** — real email delivery is not configured (`REVIEWER_EMAIL` / SMTP). "
-                    "This review remains safely saved in the local Human Review Queue."
+                    "**No email was sent** — email delivery is not configured on the server (`REVIEWER_EMAIL`). "
+                    "This review remains safely saved in the Human Review Queue."
                 )
 
             st.warning(
@@ -676,9 +677,19 @@ def _render_chat_panel(
                         placeholder.markdown(body["answer"])
                     else:
                         placeholder.error(body.get("detail", f"Request failed (HTTP {code})."))
+            except httpx.TimeoutException:
+                placeholder.error(
+                    "The RouteWise service took too long to respond. If it was idle, the free "
+                    "hosting tier may be waking up (about 1 minute). Please try again."
+                )
+            except httpx.ConnectError:
+                placeholder.error(
+                    "Unable to reach the RouteWise service right now. It may be starting up or "
+                    "temporarily unavailable. Please try again in a minute."
+                )
             except Exception:
                 placeholder.error(
-                    "Unable to reach the RouteWise service. Please verify the local backend is running."
+                    "Something went wrong while contacting the RouteWise service. Please try again."
                 )
 
             # Guard against appending an in-flight response if user logged out or switched mid-stream

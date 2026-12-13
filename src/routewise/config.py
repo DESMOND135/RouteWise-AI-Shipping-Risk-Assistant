@@ -109,7 +109,12 @@ class Settings(BaseSettings):
     hitl_high_value_usd: float = 250000.0
     hitl_min_rag_confidence: float = 0.30
     reviewer_email: str = ""
-    email_provider: Literal["simulated", "smtp"] = "simulated"
+    # simulated = local outbox file; smtp = Gmail App Password (works locally, but
+    # Render FREE web services block outbound SMTP ports 25/465/587);
+    # resend = HTTPS email API on port 443 (works on Render free tier).
+    email_provider: Literal["simulated", "smtp", "resend"] = "simulated"
+    resend_api_key: str = ""
+    resend_from_email: str = "RouteWise AI <onboarding@resend.dev>"
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
     smtp_username: str = ""

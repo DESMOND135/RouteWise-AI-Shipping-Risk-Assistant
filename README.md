@@ -15,6 +15,112 @@
 - Live checks performed on 2026-12-12: health, login, wrong password / missing / tampered token rejected (401), 4-user conversation isolation (cross-user 403), Groq answers with tool calls, document citations, SSE streaming through Render, logout token revocation.
 - Still simulated online: weather and web search (mock), human-review email (no reviewer email configured on the server), semantic cache is in-memory (resets on restart). LangSmith tracing is off unless enabled in Render settings.
 
+### Deployed Architecture & Data Flow
+
+```mermaid
+flowchart LR
+    U["Browser (any device)"] --> S["Streamlit Community Cloud<br/>app.py (login + chat UI)"]
+    S -- "HTTPS + JWT Bearer token<br/>JSON or SSE stream" --> R["Render Free Web Service<br/>FastAPI main.py (Docker)"]
+    R --> G["Input guardrails"] --> C["Semantic cache<br/>(in-memory, per tenant+user)"]
+    C --> O["LangGraph orchestrator"]
+    O --> T1["Shipment tool<br/>(read-only SQL)"]
+    O --> T2["Compliance RAG<br/>(in-container index of 4 fictional PDFs)"]
+    O --> T3["Weather / Web search<br/>(mock by default)"]
+    O --> L["Groq API<br/>openai/gpt-oss-120b"]
+    T1 --> N[("Neon PostgreSQL Free<br/>shipments, users, conversations,<br/>agent state, reviews, revoked tokens")]
+    O --> N
+    O -. "optional traces" .-> LS["LangSmith (off by default)"]
+```
+
+1. The user signs in on Streamlit; Streamlit sends the username/password to `POST /api/v1/auth/login`.
+2. FastAPI checks the PBKDF2 password hash in Neon and returns a signed JWT (2 h expiry). Streamlit keeps it only in the browser session.
+3. Each chat request carries the JWT. FastAPI verifies the signature, expiry and revocation list, and takes the user and tenant **from the token**, not from the request body.
+4. Input guardrails → semantic cache lookup (scoped to tenant + user) → LangGraph plans tools → tools run with timeouts → Groq writes the answer → output guardrails → the answer, citations and agent state are saved in Neon.
+5. With streaming, tokens travel Groq → FastAPI (SSE) → Streamlit as they are generated. The authoritative output check runs on the full answer before it is saved or cached.
+
+### Free Services Used & Their Terms (check limits yourself; they change)
+
+| Service | What it does here | Plan | Terms / limits |
+|---|---|---|---|
+| Streamlit Community Cloud | Hosts the frontend | Free | https://streamlit.io/cloud , https://docs.streamlit.io/deploy/streamlit-community-cloud/status |
+| Render | Hosts the FastAPI backend (Docker) | Free web service (sleeps after 15 min idle, blocks outbound SMTP) | https://render.com/pricing , https://render.com/docs/free |
+| Neon | Persistent PostgreSQL | Free (0.5 GB per project, limited compute hours) | https://neon.com/pricing |
+| Groq | LLM (`openai/gpt-oss-120b`) | Free tier with rate limits | https://console.groq.com/settings/limits , https://groq.com/pricing |
+| LangSmith | Optional tracing | Free Developer plan | https://www.langchain.com/pricing |
+| Resend | Optional HITL email over HTTPS | Free plan | https://resend.com/pricing |
+| GitHub Actions | CI/CD | Free for public repos | https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions |
+
+Nothing in this project is on a paid plan. AWS Terraform code exists but **has not been deployed**.
+
+### Deployment Status (verified 2026-12-12 / 2026-12-13)
+
+| Status | Items |
+|---|---|
+| **Implemented and tested live** | Render `/health` (database, RAG index, cache, Groq, JWT auth all `ok`); 4 logins; wrong password, missing token, tampered token → 401; dev-accounts endpoint hidden (404); cross-user conversation access → 403 for 3 other users; Groq answer using shipment + weather + compliance tools; compliance citations (document + page); SSE streaming through Render (484 events, first event ≈ 3.9 s); logout revokes the token; a conversation saved before a Render redeploy was still readable afterwards (Neon persistence); Streamlit sign-in page renders in production mode with no credentials panel. |
+| **Implemented, tested locally only** | Token expiry (unit test with an expired JWT); LLM-failure notice and "do not cache degraded answers"; Resend email provider (mocked HTTP); review queue survives email failure; frontend timeout/connection messages. |
+| **Mocked / simulated** | Weather and web search (mock providers, labelled); HITL email (simulated or skipped until Resend is configured); all shipment and compliance data is fictional. |
+| **Missing / not production-grade** | Redis/persistent cache online (in-memory only); real identity provider (SSO/OAuth); rate limiting per user; automated backups beyond Neon's built-in history; load testing (a 100-user target has **not** been tested); alerting. |
+| **Needs your action or a paid service** | Rotate the Groq and LangSmith keys that were shared in chat; optionally enable LangSmith on Render; optionally configure Resend for email; Neon point-in-time restore beyond the free window and Render always-on instances are paid. |
+
+### Operating the Live Deployment
+
+**Monitoring**
+- Health: `https://routewise-ai-backend.onrender.com/health` (each component reports `ok` or `degraded`). Render runs this as its health check and will not switch traffic to a new release that fails it.
+- Logs: Render dashboard → `routewise-ai-backend` → **Logs** (structured Python logging; secrets and emails are scrubbed). Streamlit: app menu → **Manage app** → logs.
+- Traces (optional): set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` in Render → Environment, then open https://smith.langchain.com → project `routewise-ai-demo`.
+- Post-deploy check: `python scripts/live_smoke_test.py` (reads demo passwords from the gitignored `.routewise_local/online_demo_passwords.json`; never prints them).
+
+**What the user sees when something fails**
+
+| Failure | Behaviour |
+|---|---|
+| Groq rate limit / outage | A clear notice at the top of the answer says the AI model is unavailable and the answer was assembled directly from the fictional records/documents. That answer is **not cached**. |
+| Weather / web tool error or timeout | The tool is marked failed, the answer lists a "Service Warnings" section, and the result is not cached. |
+| Database unreachable | `/health` reports `degraded`; API returns a safe generic error (no stack traces or connection strings). |
+| Backend asleep / unreachable | Streamlit shows "service may be waking up (about 1 minute), please try again". |
+| Email cannot be sent | The review stays `PENDING_REVIEW` in the queue; chat states "No email was sent" with the reason. "Email sent" appears only when the provider accepted it. |
+
+**Deploying updates and rolling back**
+- Deploy: push to `main` → GitHub Actions runs lint, tests, offline eval, Docker build and Terraform validate → Render (`autoDeploy: true`) and Streamlit Cloud rebuild automatically.
+- Roll back the backend: Render → service → **Events/Deploys** → pick the last good deploy → **Rollback** (or **Manual Deploy → Deploy a specific commit**). Roll back code for both apps with `git revert <bad-commit>` and push.
+- Improvement for a real team: make Render deploy only after CI passes (Render "Auto-Deploy: After CI checks pass") and protect `main` with required checks.
+
+**Backups and restore**
+- Neon keeps a short history (free plan restore window) and supports **branches**: Neon console → Branches → create a branch from a past point in time → point `DATABASE_URL` at it to restore. Not exercised in this project.
+- Logical backup you can run for free: `pg_dump "$DATABASE_URL" -Fc -f routewise.dump` and restore with `pg_restore -d "$NEW_DATABASE_URL" routewise.dump` (requires PostgreSQL client tools; not tested here).
+- Shipments and PDFs can always be rebuilt from Git (`scripts/load_shipments.py`, auto-seeding on startup); conversations exist only in Neon.
+
+**Rotating credentials**
+| Secret | Rotate at | Then update |
+|---|---|---|
+| `GROQ_API_KEY` | https://console.groq.com/keys → create new, delete old | Render → Environment, local `.env`, GitHub secret (if used) |
+| `LANGSMITH_API_KEY` | smith.langchain.com → Settings → API Keys | Render → Environment, local `.env` |
+| `DATABASE_URL` password | Neon → Roles → `neondb_owner` → Reset password | Render → Environment |
+| `JWT_SECRET_KEY` | Render → Environment → regenerate value | Restart; all users must log in again |
+| Demo passwords | Edit `.routewise_local/online_demo_passwords.json` | Render `DEMO_USER_PASSWORDS_JSON` (existing hashes are re-seeded on startup) |
+
+### Security: What Was Tested and Its Limits
+- Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes (200,000 iterations); plain passwords are never stored or logged.
+- JWT HS256 tokens carry `sub`, `tenant_id`, `role`, `jti`, `exp`; logout writes the `jti` to a revocation table in Neon.
+- Ownership checks: conversations, agent state and cache entries are keyed by tenant **and** user; another user's conversation ID returns 403.
+- Secrets audit: `.env` and `.routewise_local/` are gitignored; a scan of the full Git history found only dummy test strings (e.g. `gsk_abcd…`) and no real Groq, LangSmith, Neon, Resend, Tavily or AWS keys.
+- **Limits:** no penetration test, no brute-force lockout or rate limiting, tokens are held in the Streamlit session (not HttpOnly cookies), demo accounts share one admin role model, guardrails are pattern-based and can be bypassed. This is a demo authentication system, not production IAM.
+
+### Implemented vs. Proposed Production Improvements
+
+| Area | Implemented now | Proposed for production |
+|---|---|---|
+| Auth | JWT + PBKDF2, 4 demo users, revocation | OIDC/SSO (Cognito/Auth0), MFA, lockout, rate limits |
+| Data | Neon Postgres, read-only shipment connection | Managed RDS with PITR, separate read-only DB role, migrations (Alembic) |
+| Cache | In-memory semantic cache (resets on restart) | Redis Stack / ElastiCache with CDC invalidation |
+| Retrieval | In-container hybrid index of 4 PDFs | Weaviate/managed vector DB, reranker model, OCR |
+| LLM | Groq direct via Python gateway, grounded fallback with notice | LiteLLM proxy with fallback models, budgets, cost tracking |
+| Email | Simulated / Resend HTTPS (optional) | Verified domain, delivery webhooks |
+| Ops | Health checks, Render logs, optional LangSmith, CI | CloudWatch/Grafana dashboards, alerts, load tests, blue-green deploys on EKS (Terraform written, not applied) |
+
+### Interview Summary (30 seconds)
+"RouteWise AI is a shipping-risk assistant for fictional sea shipments of dairy products. A Streamlit chat UI calls a FastAPI backend. The backend checks a JWT, applies input guardrails and a per-user semantic cache, then a single LangGraph agent decides which tools to call: read-only shipment SQL, a hybrid RAG search over compliance PDFs with page citations, and weather/web tools. Groq generates the answer, which is streamed with Server-Sent Events and checked again before it is saved. It runs live on free tiers (Streamlit Cloud, Render, Neon), has CI with tests, an offline evaluation and a RAGAS evaluation, and Terraform for an AWS design that I have deliberately not deployed. The main gaps for production are a real identity provider, persistent Redis, rate limiting, alerting and load testing."
+
 ---
 
 ## 1. Project Overview
@@ -305,12 +411,12 @@ ruff check src tests eval scripts main.py app.py
 pytest -v
 ```
 
-All **43 unit and integration tests** run offline with zero API keys and verify guardrails, DB-level read-only enforcement, 4-user local-dev login & server-verified sessions, tenant & per-user conversation isolation (API + Streamlit UI `AppTest` + `HTTP 401`/`403` enforcement), PDF extraction & hybrid RAG on fictional dairy SOPs, semantic cache TTL/isolation/invalidation, LangGraph routing/step-caps/timeouts/greetings/streaming, MCP stdio weather server, token-protected HITL review + email notifications, RAGAS error recording & null-safety, and FastAPI endpoints.
+All **52 unit and integration tests** run offline with zero API keys and verify guardrails, DB-level read-only enforcement, 4-user local-dev login & server-verified sessions, tenant & per-user conversation isolation (API + Streamlit UI `AppTest` + `HTTP 401`/`403` enforcement), PDF extraction & hybrid RAG on fictional dairy SOPs, semantic cache TTL/isolation/invalidation, LangGraph routing/step-caps/timeouts/greetings/streaming, MCP stdio weather server, token-protected HITL review + email notifications (simulated, SMTP, Resend), LLM-outage notice & no caching of degraded answers, dash-tolerant shipment-ID matching, RAGAS error recording & null-safety, and FastAPI endpoints.
 
 ### GitHub Actions CI/CD ([.github/workflows/ci.yml](.github/workflows/ci.yml) & [.github/workflows/ragas-eval.yml](.github/workflows/ragas-eval.yml))
 
 - **Main CI/CD Pipeline ([.github/workflows/ci.yml](.github/workflows/ci.yml), zero secrets / zero paid APIs, runs on push, PR & manual dispatch):**
-  1. **Code Quality, Tests & Offline Evaluation (`quality-tests-eval`):** Runs Ruff lint, fictional dairy PDF generation, all 44 `pytest` unit & integration tests, `python -m eval.run_eval`, and uploads **`routewise-offline-eval-report`** as a downloadable workflow artifact.
+  1. **Code Quality, Tests & Offline Evaluation (`quality-tests-eval`):** Runs Ruff lint, fictional dairy PDF generation, all 52 `pytest` unit & integration tests, `python -m eval.run_eval`, and uploads **`routewise-offline-eval-report`** as a downloadable workflow artifact.
   2. **Docker Image Build & Container Smoke Test (`docker-build`):** Builds both targets of [Dockerfile](Dockerfile) (`routewise-backend:ci` and `routewise-frontend:ci`) via Docker Buildx, starts the backend container, and verifies `GET /health` returns `"status":"ok"`.
   3. **Terraform IaC Validation (`terraform-validate`):** Runs `terraform fmt -check -recursive`, `terraform init -backend=false`, and `terraform validate` without AWS credentials or cloud deployment.
 - **Separate Manual RAGAS Workflow ([.github/workflows/ragas-eval.yml](.github/workflows/ragas-eval.yml)):** Triggered manually via **Actions → Run workflow** when `GROQ_API_KEY` is configured under GitHub **Settings → Secrets and variables → Actions** (never prints secrets); uploads **`routewise-ragas-eval-report`** as a downloadable artifact.
@@ -357,11 +463,11 @@ Because RouteWise has a **separate Streamlit frontend** and **FastAPI backend**,
 | :--- | :--- | :--- |
 | **Streamlit Frontend (`app.py`)** | **Streamlit Community Cloud** (Free, no credit card) | Installs lean root `requirements.txt` (`streamlit`, `httpx`); reads `API_BASE_URL` & `APP_ENV=production` from Streamlit Secrets. |
 | **FastAPI Backend (`main.py`)** | **Render Free Web Service** via [render.yaml](render.yaml) + [Dockerfile](Dockerfile) (Free, 750 hrs/mo, 512 MB RAM, no credit card) | Sleeps after 15 min idle (~30–60s cold start). Emits SSE `: keep-alive` pings every 15s for reliable streaming. |
-| **Shipments, Conversations, Agent State, HITL, Users & Revoked JWTs** | **Neon Serverless PostgreSQL** (Free, 1 GB storage, 100 CU-hrs/mo, no credit card) | **Persistent** across container restarts; tables auto-initialize on FastAPI startup (`POSTGRES_SCHEMA_SQL`). |
+| **Shipments, Conversations, Agent State, HITL, Users & Revoked JWTs** | **Neon Serverless PostgreSQL** (Free, 0.5 GB per project, limited compute hours, no credit card) | **Persistent** across container restarts; tables auto-initialize on FastAPI startup (`POSTGRES_SCHEMA_SQL`). |
 | **Compliance PDF RAG Index** | In-container `LocalHybridVectorStore` | 4 fictional dairy PDFs are in Git (`data/compliance_docs/`); auto-indexed in `<0.5s` on every backend startup. |
 | **Semantic Cache** | In-memory (`CACHE_BACKEND=memory`) or optional **Upstash Redis Free Tier** | In-memory resets on backend sleep/restart; optional Upstash `REDIS_URL` persists across restarts. |
 | **LLM & Monitoring** | **Groq Free Tier** + optional **LangSmith Free Developer Plan** | API keys entered ONLY in Render Environment Secrets (never GitHub). |
-| **Weather, Web Search & HITL Email** | Mock / Simulated by default (clearly labelled) | Optional free `open_meteo` weather (no key), optional Tavily, optional free Gmail SMTP via Render Secrets. |
+| **Weather, Web Search & HITL Email** | Mock / Simulated by default (clearly labelled) | Optional free `open_meteo` weather (no key), optional Tavily, optional free **Resend** HTTPS email via Render Secrets (Render free blocks SMTP ports, so Gmail SMTP only works locally). |
 
 **Step-by-step free online deployment:**
 1. **Create Free Persistent Postgres on Neon** (`https://neon.tech`, GitHub sign-in, no credit card) → create project `routewise-ai` → copy the `postgresql://...?sslmode=require` connection string.

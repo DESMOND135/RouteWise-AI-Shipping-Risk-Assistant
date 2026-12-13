@@ -88,6 +88,15 @@ _KNOWN_PORTS = [
 _DAIRY_PRODUCTS = ["milk", "cheese", "gouda", "mozzarella", "yoghurt", "yogurt", "butter"]
 
 
+# Shown to the user whenever the configured AI model fails and we fall back to a
+# grounded answer built directly from the tool results (no AI summarisation).
+LLM_UNAVAILABLE_NOTICE = (
+    "> **Notice:** The AI model is temporarily unavailable (for example a rate limit "
+    "or network error). The answer below was assembled directly from the retrieved "
+    "fictional records and documents without AI summarisation. Please try again shortly."
+)
+
+
 def is_greeting_or_smalltalk(text: str) -> bool:
     """Return True for pure greetings/pleasantries that should not invoke domain tools."""
     return bool(_GREETING_RE.match((text or "").strip()))
@@ -136,6 +145,9 @@ class OrchestratorState(TypedDict, total=False):
     citations: list[dict[str, Any]]
     hitl_summary: dict[str, Any]
     started_at: float
+    # True when an LLM is configured but failed (rate limit, timeout, outage) and
+    # the answer was assembled directly from tool results instead.
+    llm_degraded: bool
 
 
 class RouteWiseOrchestrator:
@@ -915,8 +927,13 @@ class RouteWiseOrchestrator:
                 tool_context=tool_context,
             )
 
-        draft = llm_answer or self._build_structured_demo_answer(state)
-        return {"draft_answer": draft, "citations": citations}
+        if llm_answer:
+            return {"draft_answer": llm_answer, "citations": citations, "llm_degraded": False}
+        draft = self._build_structured_demo_answer(state)
+        degraded = self.llm_gateway.is_llm_enabled
+        if degraded:
+            draft = f"{LLM_UNAVAILABLE_NOTICE}\n\n{draft}"
+        return {"draft_answer": draft, "citations": citations, "llm_degraded": degraded}
 
     def _node_hitl_assess(self, state: OrchestratorState) -> dict[str, Any]:
         reasons = self.hitl_queue.assess_risk_reasons(
@@ -1017,6 +1034,8 @@ class RouteWiseOrchestrator:
             and bool(state.get("tool_traces"))
             and not (state.get("tool_errors") or [])
             and "cross_tenant_output_blocked" not in (state.get("output_flags") or [])
+            # Never cache degraded answers produced while the AI model was failing.
+            and not state.get("llm_degraded", False)
         )
         if should_cache:
             self.semantic_cache.store(
@@ -1251,14 +1270,22 @@ class RouteWiseOrchestrator:
                             "Streaming LLM synthesis failed (%s); falling back to grounded synthesis.",
                             type(exc).__name__,
                         )
+                        if streamed_from_model:
+                            # Some tokens were already shown: visibly separate them
+                            # from the fallback answer instead of silently mixing.
+                            yield ("chunk", {"delta": "\n\n---\n\n", "stream_source": "fallback"})
                         accumulated_parts = []
                         streamed_from_model = False
 
                 if streamed_from_model and "".join(accumulated_parts).strip():
                     state["draft_answer"] = "".join(accumulated_parts).strip()
+                    state["llm_degraded"] = False
                 else:
                     # Demo mode or fallback: stream deterministically in small readable increments
                     fallback_answer = self._build_structured_demo_answer(state)
+                    if self.llm_gateway.is_llm_enabled:
+                        state["llm_degraded"] = True
+                        fallback_answer = f"{LLM_UNAVAILABLE_NOTICE}\n\n{fallback_answer}"
                     state["draft_answer"] = fallback_answer
                     words = fallback_answer.split(" ")
                     for i in range(0, len(words), 5):

@@ -1,11 +1,15 @@
 """Email notifier for Human-in-the-Loop (HITL) review escalations.
 
-Supports two zero-cost local modes via `EMAIL_PROVIDER`:
+Supports three zero-cost modes via `EMAIL_PROVIDER`:
 1. `simulated` (default): Writes a clearly labelled simulated email entry to
    `.routewise_local/simulated_emails.jsonl` (gitignored) so you can test the
    full reviewer link + one-time approval token flow locally with zero SMTP setup.
 2. `smtp`: Sends a real email via standard STARTTLS SMTP (e.g., Gmail's free
    `smtp.gmail.com:587` using a Gmail App Password — no paid email provider required).
+   NOTE: Render FREE web services block outbound SMTP ports, so use `resend` there.
+3. `resend`: Sends a real email through the Resend HTTPS API (port 443). Resend's
+   free plan works without a domain when sending from `onboarding@resend.dev` to
+   the email address that owns the Resend account.
 
 Privacy & security rules enforced on every notification email:
 - NEVER includes API keys, passwords, raw shipment cargo/financial values, or PII.
@@ -98,7 +102,7 @@ class ReviewEmailNotifier:
                 status="SKIPPED",
                 recipient_masked="[unconfigured]",
                 review_url=review_url,
-                error="REVIEWER_EMAIL is not configured in local .env",
+                error="REVIEWER_EMAIL is not configured on the server (.env locally / Render Environment online)",
             )
 
         safe_reasons = [sanitize_email_reason(r) for r in reasons]
@@ -130,12 +134,80 @@ class ReviewEmailNotifier:
                 approval_token=approval_token,
             )
 
+        if self.settings.email_provider == "resend":
+            return self._send_resend_email(
+                recipient=recipient,
+                subject=subject,
+                body=body,
+                review_id=review_id,
+                review_url=review_url,
+            )
+
         return self._send_smtp_email(
             recipient=recipient,
             subject=subject,
             body=body,
             review_id=review_id,
             review_url=review_url,
+        )
+
+    def _send_resend_email(
+        self,
+        recipient: str,
+        subject: str,
+        body: str,
+        review_id: str,
+        review_url: str,
+    ) -> EmailDeliveryResult:
+        """Send via Resend's HTTPS API. SENT only when Resend returns 2xx with an email id."""
+        api_key = (self.settings.resend_api_key or "").strip()
+        if not _is_configured_value(api_key):
+            msg = "RESEND_API_KEY is not configured on the server."
+            logger.warning("HITL Resend email failed for %s: %s", review_id, msg)
+            return EmailDeliveryResult(
+                status="FAILED", recipient_masked=_mask_email(recipient), review_url=review_url, error=msg
+            )
+        try:
+            import httpx
+
+            resp = httpx.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "from": self.settings.resend_from_email,
+                    "to": [recipient],
+                    "subject": subject,
+                    "text": body,
+                },
+                timeout=15,
+            )
+        except Exception as exc:
+            err = scrub_text(f"Resend delivery error ({type(exc).__name__})")
+            logger.error("HITL Resend email failed for review_id=%s: %s", review_id, err)
+            return EmailDeliveryResult(
+                status="FAILED", recipient_masked=_mask_email(recipient), review_url=review_url, error=err
+            )
+
+        if 200 <= resp.status_code < 300 and (resp.json() or {}).get("id"):
+            logger.info(
+                "Resend API accepted HITL email for review_id=%s to=%s",
+                review_id,
+                _mask_email(recipient),
+                extra={"event": "hitl_email_sent"},
+            )
+            return EmailDeliveryResult(
+                status="SENT", recipient_masked=_mask_email(recipient), review_url=review_url
+            )
+
+        # Resend error bodies contain a message but never our key; still scrub defensively.
+        try:
+            detail = str((resp.json() or {}).get("message", ""))[:200]
+        except Exception:
+            detail = ""
+        err = scrub_text(f"Resend rejected the email (HTTP {resp.status_code}): {detail}".strip())
+        logger.error("HITL Resend email rejected for review_id=%s: %s", review_id, err)
+        return EmailDeliveryResult(
+            status="FAILED", recipient_masked=_mask_email(recipient), review_url=review_url, error=err
         )
 
     def _write_simulated_email(
@@ -189,7 +261,7 @@ class ReviewEmailNotifier:
         sender = (self.settings.smtp_from_email or username).strip()
 
         if not _is_configured_value(username) or not _is_configured_value(password):
-            msg = "SMTP credentials (SMTP_USERNAME / SMTP_PASSWORD) not configured in local .env."
+            msg = "SMTP credentials (SMTP_USERNAME / SMTP_PASSWORD) are not configured on the server."
             logger.warning("HITL SMTP email failed for %s: %s", review_id, msg)
             return EmailDeliveryResult(
                 status="FAILED",
