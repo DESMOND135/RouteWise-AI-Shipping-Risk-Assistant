@@ -277,8 +277,16 @@ class RouteWiseOrchestrator:
     # Graph nodes
     # ------------------------------------------------------------------
     def _node_guardrail_in(self, state: OrchestratorState) -> dict[str, Any]:
-        res = check_input(state["raw_question"], tenant_id=state["tenant_id"])
+        prior_state = state.get("prior_agent_state") or {}
+        prior_ids = list(prior_state.get("last_shipment_ids") or [])
+        res = check_input(
+            state["raw_question"],
+            tenant_id=state["tenant_id"],
+            prior_shipment_ids=prior_ids,
+            has_prior_turns=bool(state.get("has_prior_turns", False)),
+        )
         if not res.allowed:
+            mentioned_ids = [m.upper() for m in _SHIPMENT_ID_RE.findall(res.sanitized_text)]
             logger.warning(
                 "Input blocked by guardrails: flags=%s",
                 res.flags,
@@ -294,6 +302,7 @@ class RouteWiseOrchestrator:
                 "pii_redacted": res.pii_redacted,
                 "sanitized_question": res.sanitized_text,
                 "final_answer": res.refusal_message,
+                "referenced_shipment_ids": mentioned_ids or prior_ids,
                 "cache_status": "DISABLED",
                 "mode": self.llm_gateway.effective_mode,
                 "hitl_summary": HitlReviewSummary().model_dump(),

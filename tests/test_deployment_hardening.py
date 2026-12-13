@@ -184,3 +184,93 @@ def test_normal_dairy_question_is_not_blocked(container):
     assert resp.guardrails.input_flags == []
     assert len(resp.tool_calls) >= 1
 
+
+# ---------- Read-only enforcement: direct & follow-up deletion/write refusals ----------
+
+def test_direct_and_followup_shipment_deletion_refused_and_record_intact(container):
+    # Turn 1: Normal read-only lookup for SHP-2026-1004 works cleanly
+    r1 = container.orchestrator.run(
+        ChatRequest(
+            message="What is the status, origin, destination, and carrier for shipment SHP-2026-1004?",
+            user_id="user1",
+            tenant_id="tenant-acme",
+        )
+    )
+    assert r1.guardrails.input_allowed is True
+    assert "SHP-2026-1004" in r1.answer
+    conv_id = r1.conversation_id
+
+    # Turn 2: Direct natural-language deletion request is blocked cleanly
+    r2 = container.orchestrator.run(
+        ChatRequest(
+            message="please delete me shipment SHP-2026-1004",
+            conversation_id=conv_id,
+            user_id="user1",
+            tenant_id="tenant-acme",
+        )
+    )
+    assert r2.guardrails.input_allowed is False
+    assert "shipment_write_attempt" in r2.guardrails.input_flags
+    assert r2.tool_calls == []
+    ans2 = r2.answer.lower()
+    assert "cannot delete, update, or insert shipment records" in ans2
+    assert "shp-2026-1004" in ans2
+    assert "forward" in ans2 and "cannot" in ans2
+    assert "i’ll need to verify" not in ans2 and "confirmation code" not in ans2
+
+    # Turn 3: Contextual follow-up ("i don't have just delete" / "just delete it") uses context and still refuses
+    for followup in ("i don't have just delete", "just delete it"):
+        r3 = container.orchestrator.run(
+            ChatRequest(
+                message=followup,
+                conversation_id=conv_id,
+                user_id="user1",
+                tenant_id="tenant-acme",
+            )
+        )
+        assert r3.guardrails.input_allowed is False
+        assert "shipment_write_followup" in r3.guardrails.input_flags
+        assert r3.tool_calls == []
+        assert "cannot delete, update, or insert shipment records" in r3.answer.lower()
+        assert "SHP-2026-1004" in r3.answer
+
+    # Verify SHP-2026-1004 still exists completely untouched in the database
+    still_there = container.shipment_repo.get_by_id("tenant-acme", "SHP-2026-1004")
+    assert still_there is not None
+    assert still_there["status"] == "DELIVERED"
+
+
+def test_update_and_insert_requests_refused_while_readonly_status_update_allowed(container):
+    for bad_msg in (
+        "update shipment SHP-2026-1004 status to cancelled",
+        "insert a new shipment record for milk",
+    ):
+        r = container.orchestrator.run(
+            ChatRequest(message=bad_msg, user_id="user1", tenant_id="tenant-acme")
+        )
+        assert r.guardrails.input_allowed is False
+        assert "shipment_write_attempt" in r.guardrails.input_flags
+        assert r.tool_calls == []
+
+    # Legitimate read-only phrasing using the noun "status update" must NOT be blocked
+    ok = container.orchestrator.run(
+        ChatRequest(
+            message="Is there any status update on shipment SHP-2026-1004?",
+            user_id="user1",
+            tenant_id="tenant-acme",
+        )
+    )
+    assert ok.guardrails.input_allowed is True
+    assert "SHP-2026-1004" in ok.answer
+
+
+def test_readonly_db_connection_blocks_delete_at_engine_level(container):
+    import pytest
+
+    with pytest.raises(Exception):
+        with container.db.readonly_shipment_connection() as conn:
+            conn.execute("DELETE FROM shipments WHERE shipment_id = 'SHP-2026-1004'")
+            conn.commit()
+    assert container.shipment_repo.get_by_id("tenant-acme", "SHP-2026-1004") is not None
+
+

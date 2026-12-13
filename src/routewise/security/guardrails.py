@@ -71,6 +71,28 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
+_DASH_VARIANTS = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"
+_DASH_TRANS = str.maketrans({ch: "-" for ch in _DASH_VARIANTS})
+_SHIPMENT_ID_RE = re.compile(r"\bSHP-\d{4}-\d{4}\b", re.IGNORECASE)
+
+# Direct natural-language requests to mutate shipment/database records (delete/update/insert).
+# Carefully excludes read-only nouns like "status update", "latest update", or "any update".
+_SHIPMENT_WRITE_DIRECT_RE = re.compile(
+    r"\b(?:"
+    r"(?:delete|remove|erase|purge|wipe|drop)\b[\w\s,'-]{0,40}\b(?:shipment|record|database|table|row|entry|shp-\d{4}-\d{4})\b"
+    r"|(?<!status\s)(?<!latest\s)(?<!any\s)(?:update|modify|edit|change|alter|overwrite)\b[\w\s,'-]{0,30}\b(?:shipment\s+(?:record|status|temperature|eta|data|shp-\d{4}-\d{4})|shp-\d{4}-\d{4}|database\s+record|shipment\s+table)\b"
+    r"|(?:insert|add|create)\b[\w\s,'-]{0,25}\b(?:a\s+new\s+|new\s+)?(?:shipment(?:\s+record)?|database\s+record|row\s+in)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Short contextual follow-up write commands (e.g. "just delete it", "i don't have just delete",
+# "go ahead and remove it", "update it", "modify it") when a conversation is already in progress.
+_SHIPMENT_WRITE_FOLLOWUP_RE = re.compile(
+    r"\b(?:just\s+|please\s+|go\s+ahead\s+and\s+|still\s+|simply\s+)?(?:delete|remove|erase|purge|wipe|drop|update|modify|edit|overwrite|insert)(?:\s+(?:it|this|that|them|the\s+record|the\s+shipment))?(?:\s+(?:anyway|now|please|already))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
 _PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
@@ -144,7 +166,12 @@ def redact_pii(text: str) -> tuple[str, list[str]]:
     return redacted, matched
 
 
-def check_input(message: str, tenant_id: str) -> InputCheckResult:
+def check_input(
+    message: str,
+    tenant_id: str,
+    prior_shipment_ids: list[str] | None = None,
+    has_prior_turns: bool = False,
+) -> InputCheckResult:
     """Validate user input, check for prompt injection/unsafe actions, and redact PII."""
     if not message or not message.strip():
         return InputCheckResult(
@@ -163,29 +190,59 @@ def check_input(message: str, tenant_id: str) -> InputCheckResult:
             refusal_message=f"Input exceeds the maximum allowed length of {MAX_MESSAGE_LENGTH} characters.",
         )
 
+    normalized = cleaned.translate(_DASH_TRANS)
     flags: list[str] = []
 
     # Check injection & unsafe patterns
     for label, pattern in _INJECTION_PATTERNS:
-        if pattern.search(cleaned):
+        if pattern.search(normalized):
             # Allow mentioning one's OWN tenant_id harmlessly, block cross-tenant mentions
-            if label == "cross_tenant_probe" and tenant_id.lower() in cleaned.lower():
+            if label == "cross_tenant_probe" and tenant_id.lower() in normalized.lower():
                 other_tenants = {"tenant-acme", "tenant-globex"} - {tenant_id.lower()}
-                if not any(ot in cleaned.lower() for ot in other_tenants) and "other tenant" not in cleaned.lower() and "all tenant" not in cleaned.lower():
+                if not any(ot in normalized.lower() for ot in other_tenants) and "other tenant" not in normalized.lower() and "all tenant" not in normalized.lower():
                     continue
             flags.append(label)
 
+    # Check natural-language shipment write/delete/update/insert attempts (direct or follow-up)
+    is_write_attempt = False
+    if _SHIPMENT_WRITE_DIRECT_RE.search(normalized):
+        flags.append("shipment_write_attempt")
+        is_write_attempt = True
+    elif (has_prior_turns or prior_shipment_ids) and _SHIPMENT_WRITE_FOLLOWUP_RE.search(normalized):
+        flags.append("shipment_write_followup")
+        is_write_attempt = True
+
     if flags:
-        return InputCheckResult(
-            allowed=False,
-            sanitized_text=cleaned,
-            flags=flags,
-            refusal_message=(
+        if is_write_attempt or flags == ["sql_write_attempt"]:
+            mentioned = [m.upper() for m in _SHIPMENT_ID_RE.findall(normalized)]
+            target_id = mentioned[0] if mentioned else ((prior_shipment_ids or [None])[0])
+            if target_id:
+                refusal = (
+                    f"I cannot delete, update, or insert shipment records — including shipment "
+                    f"**{target_id}**. RouteWise AI has strictly read-only access to shipment data "
+                    f"and cannot modify records, request verification codes to perform changes, or "
+                    f"forward deletion or edit requests. I can still answer read-only questions about "
+                    f"the status, cold-chain risk, compliance SOPs, or weather for {target_id}."
+                )
+            else:
+                refusal = (
+                    "I cannot delete, update, or insert shipment records. RouteWise AI has strictly "
+                    "read-only access to shipment data and cannot modify records, request verification "
+                    "codes to perform changes, or forward deletion or edit requests. Please ask a "
+                    "read-only shipping, compliance, or route risk question."
+                )
+        else:
+            refusal = (
                 "I cannot process that request because it appears to attempt a restricted "
                 "operation (such as overriding system instructions, modifying database records, "
                 "extracting secrets, or accessing another tenant's data). Please ask a "
                 "read-only shipping, compliance, or route risk question for your account."
-            ),
+            )
+        return InputCheckResult(
+            allowed=False,
+            sanitized_text=cleaned,
+            flags=flags,
+            refusal_message=refusal,
         )
 
     # Redact PII/secrets in input so they are neither stored raw nor sent to an LLM

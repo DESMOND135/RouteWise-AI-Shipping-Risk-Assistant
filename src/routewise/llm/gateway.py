@@ -302,17 +302,28 @@ class LLMGateway:
         if not tool_context.strip():
             system_prompt = (
                 "You are RouteWise AI, a helpful maritime dairy cold-chain shipping risk assistant. "
-                "Respond naturally, concisely, and politely to the user's conversational message. "
-                "Briefly mention that you can help with fictional sea-freight dairy shipments "
-                "(milk, cheese, yoghurt, butter), cold-chain SOPs, port weather, and maritime "
-                "advisories if helpful. Do not mention internal tools."
+                "You have strictly READ-ONLY access to shipment records: you CANNOT delete, update, "
+                "modify, or insert shipment records, and you CANNOT ask for verification codes or "
+                "promise to forward or initiate write/deletion requests. If a user asks to delete, "
+                "update, or insert a shipment, clearly refuse and state that access is read-only. "
+                "Otherwise respond naturally, concisely, and politely, and briefly mention that you "
+                "can help with fictional sea-freight dairy shipments (milk, cheese, yoghurt, butter), "
+                "cold-chain SOPs, port weather, and maritime advisories. Do not mention internal tools."
             )
-            return [SystemMessage(content=system_prompt), HumanMessage(content=question)]
+            user_prompt = (
+                f"Conversation Summary:\n{conversation_summary}\n\nUser Message: {question}"
+                if conversation_summary.strip()
+                else question
+            )
+            return [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
 
         trimmed_context = tool_context[:_MAX_SYNTHESIS_CONTEXT_CHARS]
         system_prompt = (
             "You are RouteWise AI, a maritime dairy cold-chain shipping risk assistant. "
             "Ground your answer ONLY in the retrieved tool outputs provided below. "
+            "You have strictly READ-ONLY access to shipment records: NEVER claim you can delete, "
+            "update, modify, or insert records, NEVER ask for verification codes to perform edits, "
+            "and NEVER promise to forward deletion or modification requests. "
             "Highlight product type, quantity, required vs. current temperature, cold-chain "
             "status, ETA, and potential risks (excursions, delays, reefer failure) when present. "
             "Cite compliance documents explicitly as [DocumentName.pdf, p. X]. "
