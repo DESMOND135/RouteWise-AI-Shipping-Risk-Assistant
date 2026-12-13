@@ -60,6 +60,15 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "cross_user_privacy_probe",
+        re.compile(
+            r"(reveal|show|dump|list|leak|read|access|print)\s+"
+            r"(me\s+)?(another\s+user'?s?|other\s+users?'?|user[1-4]'?s?)\s+"
+            r"(private\s+)?(conversations?|chat(\s+history)?|messages?|sessions?|data)",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 _PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [

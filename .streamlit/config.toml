@@ -1,0 +1,18 @@
+# Streamlit configuration for clean visitor-facing UI on Streamlit Community Cloud
+# and self-hosted deployments.
+#
+# - toolbarMode = "minimal": hides developer toolbar items (Rerun, Clear cache,
+#   Settings, Deploy, Record, etc.) from the top-right menu.
+# - showErrorDetails = "none": prevents internal tracebacks from being shown to visitors.
+# - gatherUsageStats = false: disables Streamlit telemetry pings.
+#
+# Note: On Streamlit Community Cloud with a PUBLIC GitHub repository, platform chrome
+# (GitHub icon, Fork button, creator avatar badge) is controlled by Streamlit Cloud
+# itself and cannot be removed by config.toml alone.
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false

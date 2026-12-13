@@ -17,7 +17,8 @@ ENV/
 *.pem
 *.key
 
-# Local prototype data/state generated at runtime
+# Local demo credentials & runtime state (NEVER commit!)
+local_credentials/
 .routewise_local/
 *.db
 *.sqlite3
