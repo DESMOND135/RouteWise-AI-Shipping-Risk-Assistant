@@ -128,7 +128,7 @@ def lookup_mock_port_weather(location: str) -> dict:
                 **data,
                 "source": "MCP_MOCK_WEATHER_SERVER",
                 "is_mock": True,
-                "notice": "[MOCK DATA] Sample port weather forecast for prototype demonstration only.",
+                "notice": "[MOCK DATA] Sample port weather forecast for demonstration and testing only.",
             }
     return {
         "location": location or "Unknown Port",
@@ -140,7 +140,7 @@ def lookup_mock_port_weather(location: str) -> dict:
         "advisory": "No severe weather alert in local mock dataset for this location.",
         "source": "MCP_MOCK_WEATHER_SERVER",
         "is_mock": True,
-        "notice": "[MOCK DATA] Sample fallback weather forecast for prototype demonstration only.",
+        "notice": "[MOCK DATA] Sample fallback weather forecast for demonstration and testing only.",
     }
 
 

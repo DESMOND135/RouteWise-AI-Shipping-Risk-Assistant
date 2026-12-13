@@ -82,7 +82,7 @@ class WebSearchTool:
         return {
             "provider": "mock",
             "is_mock": True,
-            "notice": "[MOCK DATA] Sample maritime web advisories for prototype demonstration only.",
+            "notice": "[MOCK DATA] Sample maritime web advisories for demonstration and testing only.",
             "results": [
                 {"title": c["title"], "url": c["url"], "snippet": c["snippet"]}
                 for c in chosen

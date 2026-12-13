@@ -6,7 +6,7 @@ Ingestion flow:
        * Optional extension: PaddleOCR hook if `ENABLE_PADDLE_OCR=true` and a page
          appears to be scanned (empty extracted text).
        * Optional extension: Vision-Language Model (VLM) table/diagram extraction
-         is intentionally NOT enabled in the default prototype.
+         is intentionally NOT enabled in the default configuration.
     3. Chunk text with `RecursiveCharacterTextSplitter`
     4. Embed chunks locally
     5. Index into Weaviate or LocalHybridVectorStore
@@ -116,7 +116,7 @@ def ingest_compliance_documents(
     if settings.enable_vlm_extraction:
         logger.info(
             "ENABLE_VLM_EXTRACTION=true noted, but VLM extraction is an optional extension "
-            "not bundled in the default prototype; using text extraction."
+            "not bundled in the default configuration; using text extraction."
         )
 
     splitter = RecursiveCharacterTextSplitter(

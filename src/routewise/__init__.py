@@ -1,3 +1,3 @@
-"""RouteWise AI — International Shipping Risk Assistant (Local Prototype)."""
+"""RouteWise AI — Online Maritime Dairy Cold-Chain Shipping Risk Assistant."""
 
 __version__ = "0.1.0"

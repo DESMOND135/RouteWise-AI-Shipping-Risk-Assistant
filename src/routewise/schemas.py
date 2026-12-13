@@ -81,8 +81,9 @@ class ChatResponse(BaseModel):
     hitl: HitlReviewSummary = Field(default_factory=HitlReviewSummary)
     latency_ms: float = 0.0
     notice: str = (
-        "PROTOTYPE NOTICE: Uses clearly labelled fictional shipment records, sample "
-        "compliance documents, and mock external feeds where live providers are not configured."
+        "DATA NOTICE: Uses clearly labelled fictional maritime dairy shipment records, sample "
+        "compliance documents, and mock external feeds where live providers are not configured. "
+        "Not real-world regulatory, food-safety, or legal advice."
     )
 
 

@@ -78,9 +78,9 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         title="RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant",
         version=__version__,
         description=(
-            "Local prototype for sea-freight dairy cold-chain risk assistance combining "
+            "Online maritime dairy cold-chain shipping risk assistant combining "
             "fictional dairy shipment records, fictional cold-chain compliance RAG, "
-            "mock/optional marine weather & web advisories, local-dev session auth, "
+            "mock/optional marine weather & web advisories, HS256 JWT authentication, "
             "semantic caching, and a single-agent LangGraph orchestrator."
         ),
         lifespan=lifespan,

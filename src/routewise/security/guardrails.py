@@ -1,4 +1,4 @@
-"""Practical prototype security guardrails for RouteWise AI.
+"""Practical security guardrails for RouteWise AI.
 
 What is checked:
 1. Input validation: empty/oversized messages, invalid tenant/user identifiers,
@@ -11,7 +11,7 @@ What is checked:
 4. Output checks applied to BOTH freshly generated AND cached responses before
    returning to the user.
 
-Honest prototype limitations:
+Honest limitations:
 - Regex and keyword heuristics can produce false positives on legitimate security
   discussions and can be bypassed by sophisticated adversarial phrasing or encoding.
 - Production deployments should layer a dedicated prompt-injection classifier,

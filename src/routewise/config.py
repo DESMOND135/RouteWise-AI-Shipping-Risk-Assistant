@@ -2,7 +2,7 @@
 
 Design notes:
 - Defaults are intentionally 100% local, zero-cost, and zero-credential so anyone
-  can clone the repository and run the prototype immediately.
+  can clone the repository and run the application immediately.
 - Docker services (PostgreSQL, Redis Stack, Weaviate, optional LiteLLM) and
   local LLMs (Ollama) can be toggled via `.env` without changing application code.
 """

@@ -3,7 +3,7 @@
 Production note:
 - In AWS/cloud deployments, JSON logs from stdout are shipped to Amazon CloudWatch
   Logs and metrics/traces exported via OpenTelemetry to Grafana / Prometheus.
-- In this local prototype, logs stay strictly local and apply a regex scrubbing
+- Logs apply a regex scrubbing
   filter so accidental API keys, emails, or card numbers never appear in log output.
 """
 

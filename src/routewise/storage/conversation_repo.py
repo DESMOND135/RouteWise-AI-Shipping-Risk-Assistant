@@ -11,7 +11,7 @@ Full messages vs. conversation summary (key architectural distinction):
 - Single-agent state snapshot (`agent_state_snapshots` table):
   * Persists the latest single-agent LangGraph orchestrator state (last referenced
     shipment IDs, last tools used, turn count) per `conversation_id` so follow-up
-    questions can restore state cleanly. (This prototype uses a single orchestrator
+    questions can restore state cleanly. (This application uses a single orchestrator
     agent — NOT a multi-agent state table.)
 """
 
