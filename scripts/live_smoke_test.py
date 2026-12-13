@@ -112,12 +112,19 @@ def main() -> int:
           bool(hitl.get("requires_review")) and bool(rev_id) and hitl.get("status") == "PENDING_REVIEW",
           f"review_id={rev_id} email_status={hitl.get('email_status')}")
     if rev_id:
-        bad_dec = c.post(
+        unauth_dec = c.post(
             f"/api/v1/reviews/{rev_id}/decision",
             params={"tenant_id": "tenant-acme"},
             json={"decision": "APPROVED", "approval_token": "guessed-wrong-token"},
         )
-        check("HITL decision rejects guessed token -> 403", bad_dec.status_code == 403, bad_dec.status_code)
+        check("HITL decision rejects unauthenticated caller -> 401", unauth_dec.status_code == 401, unauth_dec.status_code)
+        user_dec = c.post(
+            f"/api/v1/reviews/{rev_id}/decision",
+            headers=hdr("user1"),
+            params={"tenant_id": "tenant-acme"},
+            json={"decision": "APPROVED", "approval_token": "guessed-wrong-token"},
+        )
+        check("HITL decision rejects ordinary demo user -> 403", user_dec.status_code == 403, user_dec.status_code)
 
     inj = c.post(
         "/api/v1/chat",

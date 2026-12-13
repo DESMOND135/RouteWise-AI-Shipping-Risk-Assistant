@@ -50,10 +50,16 @@ _MIN_SECRET_LEN = 32
 
 LOCAL_DEV_USER_SPECS: list[dict[str, str]] = [
     {
-        "username": "user1",
-        "display_name": "User 1 — Dairy Ops Admin (Acme)",
+        "username": "admin",
+        "display_name": "Administrator — Compliance Reviewer",
         "tenant_id": "tenant-acme",
         "role": "admin",
+    },
+    {
+        "username": "user1",
+        "display_name": "User 1 — Dairy Ops Analyst (Acme)",
+        "tenant_id": "tenant-acme",
+        "role": "user",
     },
     {
         "username": "user2",
@@ -213,6 +219,66 @@ class LocalAuthService:
                     )
             conn.commit()
 
+    def _upsert_extra_reviewers(self) -> None:
+        """Seed optional trusted reviewer accounts from EXTRA_REVIEWERS_JSON (role='reviewer')."""
+        raw = (self.settings.extra_reviewers_json or "").strip()
+        if not raw:
+            return
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return
+        except json.JSONDecodeError:
+            logger.error("EXTRA_REVIEWERS_JSON is not valid JSON; skipping extra reviewers.")
+            return
+
+        now_iso = _now_utc().isoformat()
+        count = 0
+        with self.db.write_connection() as conn:
+            for raw_name, raw_pw in parsed.items():
+                uname = str(raw_name).strip().lower()
+                plain_pw = str(raw_pw or "")
+                if not uname or not plain_pw:
+                    continue
+                display_name = f"Reviewer — {uname}"
+                existing = self.db.execute_fetchone(
+                    conn,
+                    "SELECT username, password_salt, password_hash, role FROM local_users WHERE username = %s",
+                    (uname,),
+                )
+                if existing:
+                    expected = _hash_password(plain_pw, existing["password_salt"])
+                    if not hmac.compare_digest(expected, existing["password_hash"]) or existing.get("role") != "reviewer":
+                        salt_hex = secrets.token_hex(16)
+                        pw_hash = _hash_password(plain_pw, salt_hex)
+                        self.db.execute_write(
+                            conn,
+                            """
+                            UPDATE local_users
+                            SET display_name = %s, tenant_id = %s, role = %s,
+                                password_salt = %s, password_hash = %s
+                            WHERE username = %s
+                            """,
+                            (display_name, "tenant-acme", "reviewer", salt_hex, pw_hash, uname),
+                        )
+                else:
+                    salt_hex = secrets.token_hex(16)
+                    pw_hash = _hash_password(plain_pw, salt_hex)
+                    self.db.execute_write(
+                        conn,
+                        """
+                        INSERT INTO local_users (
+                            username, display_name, tenant_id, role,
+                            password_salt, password_hash, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (uname, display_name, "tenant-acme", "reviewer", salt_hex, pw_hash, now_iso),
+                    )
+                count += 1
+            conn.commit()
+        if count:
+            logger.info("Synchronized %d extra reviewer account(s) from environment secrets.", count)
+
     def ensure_local_dev_users(self) -> dict[str, str]:
         """Seed demo accounts with salted PBKDF2 hashes.
 
@@ -230,6 +296,7 @@ class LocalAuthService:
                 if isinstance(parsed, dict):
                     clean = {str(k).strip().lower(): str(v) for k, v in parsed.items() if v}
                     self._upsert_users(clean)
+                    self._upsert_extra_reviewers()
                     logger.info("Synchronized %d demo user account(s) from environment secrets.", len(clean))
                     return {}
             except json.JSONDecodeError:
@@ -257,6 +324,7 @@ class LocalAuthService:
                 changed = True
 
         self._upsert_users(dev_passwords)
+        self._upsert_extra_reviewers()
         if changed or not self.credentials_json_path.exists() or not self.credentials_txt_path.exists():
             self._write_local_credentials_files(dev_passwords)
 

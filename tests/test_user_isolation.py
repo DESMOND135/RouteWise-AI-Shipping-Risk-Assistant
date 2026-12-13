@@ -39,16 +39,16 @@ def _login(client, username: str, password: str) -> str:
 
 def test_local_auth_passwords_hashed_and_invalid_logins_rejected(api_client, container):
     creds = api_client.dev_passwords
-    # All 4 users exist with 4 distinct test passwords
-    assert set(creds.keys()) == {"user1", "user2", "user3", "user4"}
-    assert len(set(creds.values())) == 4
+    # Separate admin + 4 demo users exist with 5 distinct test passwords
+    assert set(creds.keys()) == {"admin", "user1", "user2", "user3", "user4"}
+    assert len(set(creds.values())) == 5
 
     # Passwords must NEVER be stored in plaintext in the database
     with container.db.write_connection() as conn:
         rows = container.db.execute_fetchall(
             conn, "SELECT username, password_salt, password_hash FROM local_users"
         )
-    assert len(rows) == 4
+    assert len(rows) == 5
     for r in rows:
         assert r["password_salt"]
         assert r["password_hash"] != creds.get(r["username"])
@@ -238,12 +238,12 @@ def test_jwt_expiry_tampered_signature_and_production_mode_safety(tmp_path):
         assert not (tmp_path / "should_not_exist.txt").exists()
         assert client.get("/api/v1/auth/dev-accounts").status_code == 404
 
-        # Login returns a valid 3-part HS256 JWT + roles (user1=admin, user2=user)
+        # Login returns a valid 3-part HS256 JWT + roles (user1/user2=user, admin=admin)
         r1 = client.post("/api/v1/auth/login", json={"username": "user1", "password": demo_pws["user1"]})
         assert r1.status_code == 200
         tok1 = r1.json()["session_token"]
         assert tok1.count(".") == 2
-        assert r1.json()["user"]["role"] == "admin"
+        assert r1.json()["user"]["role"] == "user"
 
         r2 = client.post("/api/v1/auth/login", json={"username": "user2", "password": demo_pws["user2"]})
         assert r2.status_code == 200

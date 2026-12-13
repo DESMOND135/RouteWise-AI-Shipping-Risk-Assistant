@@ -384,17 +384,32 @@ def _fetch_live_review_status(review_id: str) -> dict[str, Any] | None:
     return _get_json(f"/api/v1/reviews/{review_id}/status")
 
 
-def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) -> None:
-    """Dedicated token-protected reviewer approval page opened via email link."""
+def _render_protected_reviewer_page(
+    review_id: str,
+    tenant_id: str,
+    token: str,
+    session_token: str,
+    user_role: str,
+    reviewer_username: str,
+) -> None:
+    """Protected reviewer approval page: requires BOTH admin/reviewer login AND one-time token."""
     st.title("RouteWise AI — Human Compliance Review")
     st.caption(
-        "Protected review portal. Approval or rejection requires the cryptographic one-time "
-        "token delivered in the reviewer email notification."
+        f"Signed in as `{reviewer_username}` (`{user_role}`). "
+        "Approval or rejection requires both administrator/reviewer sign-in and the "
+        "one-time cryptographic token delivered in the reviewer notification."
     )
 
     if st.button("← Back to RouteWise AI"):
         st.query_params.clear()
         st.rerun()
+
+    if user_role not in ("admin", "reviewer"):
+        st.error(
+            "Access denied: only authorized administrators or reviewers can open "
+            "or decide on Human Compliance Review requests."
+        )
+        return
 
     if not token:
         st.error(
@@ -405,15 +420,21 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
         if not token:
             return
 
+    headers = _auth_headers(session_token)
+    headers["X-Reviewer-Token"] = token
     with httpx.Client(timeout=15.0) as client:
         resp = client.get(
             f"{API_BASE_URL}/api/v1/reviews/{review_id}/inspect",
             params={"tenant_id": tenant_id},
-            headers={"X-Reviewer-Token": token},
+            headers=headers,
         )
 
+    if resp.status_code == 401:
+        _handle_unauthorized()
+        st.error("Your session expired. Please sign in again.")
+        return
     if resp.status_code == 403:
-        st.error("Access denied: invalid or expired approval token for this review ID.")
+        st.error("Access denied: invalid approval token or insufficient reviewer permissions.")
         return
     if resp.status_code != 200:
         st.error(f"Could not load review `{review_id}` (HTTP {resp.status_code}).")
@@ -445,7 +466,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
                 f"/api/v1/reviews/{review_id}/decision",
                 {"decision": "APPROVED", "approval_token": token, "reviewer_note": note},
                 params={"tenant_id": tenant_id},
-                token="",
+                token=session_token,
             )
             if code == 200:
                 st.success("Response APPROVED. The user can now view the approved answer in chat.")
@@ -457,7 +478,7 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
                 f"/api/v1/reviews/{review_id}/decision",
                 {"decision": "REJECTED", "approval_token": token, "reviewer_note": note},
                 params={"tenant_id": tenant_id},
-                token="",
+                token=session_token,
             )
             if code == 200:
                 st.warning("Response REJECTED. The user will see a clear rejection notice in chat.")
@@ -465,10 +486,12 @@ def _render_protected_reviewer_page(review_id: str, tenant_id: str, token: str) 
             else:
                 st.error(body.get("detail", f"Failed (HTTP {code})."))
     else:
+        who = item.get("decided_by") or "authorized reviewer"
+        when = item.get("decided_at") or item.get("updated_at")
         if item["status"] == "APPROVED":
-            st.success(f"This review was **APPROVED** at `{item['updated_at']}`.")
+            st.success(f"This review was **APPROVED** by `{who}` at `{when}`.")
         else:
-            st.error(f"This review was **REJECTED** at `{item['updated_at']}`.")
+            st.error(f"This review was **REJECTED** by `{who}` at `{when}`.")
         if item.get("reviewer_note"):
             st.markdown(f"**Reviewer Note:** {item['reviewer_note']}")
 
@@ -893,15 +916,8 @@ def main() -> None:
         layout="wide",
     )
 
-    # Direct token-protected reviewer link (?review_id=rev-...&tenant_id=...&token=...)
+    # Initialize session state BEFORE checking login / reviewer query params
     qp = st.query_params
-    if qp.get("review_id"):
-        _render_protected_reviewer_page(
-            review_id=str(qp.get("review_id")),
-            tenant_id=str(qp.get("tenant_id", "tenant-acme")),
-            token=str(qp.get("token", "")),
-        )
-        return
 
     if "messages" not in st.session_state:
         st.session_state.messages = []
@@ -918,11 +934,16 @@ def main() -> None:
     if "session_epoch" not in st.session_state:
         st.session_state.session_epoch = 0
 
-    # Enforce login gate before opening the chatbot
+    # Enforce login gate BEFORE opening either the reviewer page or the chatbot
     auth_sess = st.session_state.get("auth_session")
     if not auth_sess or not auth_sess.get("token"):
         login_slot = st.empty()
         with login_slot.container():
+            if qp.get("review_id"):
+                st.info(
+                    f"Administrator or reviewer sign-in is required to open review "
+                    f"`{qp.get('review_id')}`."
+                )
             _render_local_login_screen()
         return
 
@@ -931,6 +952,18 @@ def main() -> None:
     display_name: str = auth_sess.get("display_name", username)
     tenant_id: str = auth_sess["tenant_id"]
     user_role: str = auth_sess.get("role", "user")
+
+    # Protected reviewer link (?review_id=rev-...&tenant_id=...&token=...) — requires login + role
+    if qp.get("review_id"):
+        _render_protected_reviewer_page(
+            review_id=str(qp.get("review_id")),
+            tenant_id=str(qp.get("tenant_id", tenant_id)),
+            token=str(qp.get("token", "")),
+            session_token=session_token,
+            user_role=user_role,
+            reviewer_username=username,
+        )
+        return
 
     # Guarantee visible chat state strictly matches the signed-in user
     _ensure_authenticated_chat_state(tenant_id=tenant_id, username=username, token=session_token)
@@ -989,8 +1022,8 @@ def main() -> None:
                     st.rerun()
 
         st.divider()
-        can_view_dev = APP_ENV == "local" or user_role == "admin"
-        dev_mode = st.toggle("Developer / Admin View", value=False) if can_view_dev else False
+        can_view_dev = user_role in ("admin", "reviewer")
+        dev_mode = st.toggle("Admin / Reviewer View", value=(user_role in ("admin", "reviewer") and APP_ENV != "local")) if can_view_dev else False
 
         use_streaming = True
         bypass_cache = False
@@ -1138,7 +1171,7 @@ def main() -> None:
                                     "approval_token": tok,
                                     "reviewer_note": note,
                                 },
-                                params={"tenant_id": tenant_id},
+                                params={"tenant_id": rev["tenant_id"]},
                                 token=session_token,
                             )
                             if code == 200:
@@ -1154,7 +1187,7 @@ def main() -> None:
                                     "approval_token": tok,
                                     "reviewer_note": note,
                                 },
-                                params={"tenant_id": tenant_id},
+                                params={"tenant_id": rev["tenant_id"]},
                                 token=session_token,
                             )
                             if code == 200:
@@ -1162,8 +1195,12 @@ def main() -> None:
                                 st.rerun()
                             else:
                                 st.error(body.get("detail", f"Rejected request (HTTP {code})."))
-                    elif rev.get("reviewer_note"):
-                        st.caption(f"Reviewer note: {rev['reviewer_note']}")
+                    else:
+                        who = rev.get("decided_by") or "authorized reviewer"
+                        when = rev.get("decided_at") or rev.get("updated_at")
+                        st.caption(f"Decided by `{who}` at `{when}`")
+                        if rev.get("reviewer_note"):
+                            st.caption(f"Reviewer note: {rev['reviewer_note']}")
 
         with tab_eval:
             _render_evaluation_results_tab()

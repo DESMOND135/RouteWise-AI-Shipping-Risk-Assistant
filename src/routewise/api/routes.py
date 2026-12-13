@@ -120,6 +120,18 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         u_id = validate_identifier(fallback_user or "user1", "user_id")
         return t_id, u_id
 
+    def _require_reviewer_session(request: Request) -> AuthSession:
+        """Require an authenticated JWT session with `admin` or `reviewer` role."""
+        c = _container(request)
+        token = _extract_session_token(request)
+        sess: AuthSession = c.auth_service.verify_session(token)
+        if sess.role not in ("admin", "reviewer"):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: administrator or reviewer authorization is required.",
+            )
+        return sess
+
     @app.exception_handler(ValueError)
     async def value_error_handler(_request: Request, exc: ValueError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -407,6 +419,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         )
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Human-in-the-Loop (HITL) review endpoints
     # ------------------------------------------------------------------
     @app.get("/api/v1/reviews", response_model=list[HitlReviewItem], tags=["hitl"])
@@ -414,22 +427,28 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         request: Request,
         tenant_id: str | None = Query(default=None),
     ) -> list[HitlReviewItem]:
+        """List pending and decided reviews (restricted to authenticated admins/reviewers)."""
         c = _container(request)
-        t_id, _ = _require_verified_session(request, tenant_id, None)
-        return c.hitl_queue.list_reviews(tenant_id=t_id)
+        _require_reviewer_session(request)
+        t_filter = validate_identifier(tenant_id, "tenant_id") if tenant_id else None
+        return c.hitl_queue.list_reviews(tenant_id=t_filter)
 
     @app.get("/api/v1/reviews/simulated-emails", tags=["hitl"])
     async def list_simulated_review_emails(
         request: Request,
         tenant_id: str | None = Query(default=None),
     ) -> dict:
-        """Local dev helper returning simulated reviewer emails when EMAIL_PROVIDER=simulated."""
+        """Return simulated reviewer emails when EMAIL_PROVIDER=simulated (admins/reviewers only)."""
         c = _container(request)
-        t_id, _ = _require_verified_session(request, tenant_id, None)
+        _require_reviewer_session(request)
         if c.settings.email_provider != "simulated":
             return {"email_provider": c.settings.email_provider, "emails": []}
         all_emails = c.hitl_queue.notifier.list_simulated_emails(limit=25)
-        scoped = [e for e in all_emails if e.get("tenant_id") == t_id]
+        if tenant_id:
+            t_filter = validate_identifier(tenant_id, "tenant_id")
+            scoped = [e for e in all_emails if e.get("tenant_id") == t_filter]
+        else:
+            scoped = all_emails
         return {"email_provider": "simulated", "emails": scoped}
 
     @app.get(
@@ -442,12 +461,25 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         request: Request,
         tenant_id: str | None = Query(default=None),
     ) -> HitlReviewStatusPublic:
+        """Chat-safe review status for the owning user (or an authorized admin/reviewer)."""
         c = _container(request)
-        t_id, _ = _require_verified_session(request, tenant_id, None)
+        token = _extract_session_token(request)
+        sess = c.auth_service.verify_session(token)
+        is_reviewer = sess.role in ("admin", "reviewer")
+        t_id = (
+            validate_identifier(tenant_id, "tenant_id")
+            if (is_reviewer and tenant_id)
+            else sess.tenant_id
+        )
         r_id = validate_identifier(review_id, "review_id")
-        pub = c.hitl_queue.get_public_status(tenant_id=t_id, review_id=r_id)
+        pub = c.hitl_queue.get_public_status(
+            tenant_id=t_id,
+            review_id=r_id,
+            requesting_user_id=sess.username,
+            allow_any_user=is_reviewer,
+        )
         if not pub:
-            raise HTTPException(status_code=404, detail="Review item not found for this organization.")
+            raise HTTPException(status_code=404, detail="Review item not found for this user.")
         return pub
 
     @app.get(
@@ -461,8 +493,9 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         tenant_id: str = Query(default="tenant-acme"),
         token: str = Query(default=""),
     ) -> HitlReviewItem:
-        """Token-protected reviewer inspection (accessible via one-time email link token)."""
+        """Protected reviewer inspection: requires BOTH admin/reviewer JWT AND one-time token."""
         c = _container(request)
+        _require_reviewer_session(request)
         t_id = validate_identifier(tenant_id, "tenant_id")
         r_id = validate_identifier(review_id, "review_id")
         provided = request.headers.get("X-Reviewer-Token") or token
@@ -483,8 +516,9 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         request: Request,
         tenant_id: str = Query(default="tenant-acme"),
     ) -> HitlReviewItem:
-        """Token-protected approve/reject endpoint (requires per-review cryptographic token)."""
+        """Protected approve/reject endpoint: requires admin/reviewer JWT AND one-time token."""
         c = _container(request)
+        sess = _require_reviewer_session(request)
         t_id = validate_identifier(tenant_id, "tenant_id")
         r_id = validate_identifier(review_id, "review_id")
         try:
@@ -494,6 +528,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 decision=body.decision,
                 approval_token=body.approval_token,
                 reviewer_note=body.reviewer_note,
+                decided_by=sess.username,
             )
         except ReviewAuthorizationError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

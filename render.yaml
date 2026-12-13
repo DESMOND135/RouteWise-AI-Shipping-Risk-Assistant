@@ -47,7 +47,9 @@ services:
       - key: JWT_EXPIRE_MINUTES
         value: "120"
       - key: DEMO_USER_PASSWORDS_JSON
-        sync: false # JSON map {"user1":"...","user2":"...","user3":"...","user4":"..."}
+        sync: false # JSON map {"admin":"...","user1":"...","user2":"...","user3":"...","user4":"..."}
+      - key: EXTRA_REVIEWERS_JSON
+        sync: false # Optional JSON map {"reviewer2":"..."} to add trusted reviewers without sharing admin password
       - key: LANGSMITH_TRACING
         value: "false" # Set to "true" + add LANGSMITH_API_KEY to enable tracing
       - key: LANGSMITH_API_KEY

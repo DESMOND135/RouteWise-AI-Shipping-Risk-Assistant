@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
     approval_token_hash TEXT NOT NULL DEFAULT '',
     email_status TEXT NOT NULL DEFAULT 'NOT_SENT',
     email_error TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
@@ -203,6 +205,8 @@ CREATE TABLE IF NOT EXISTS hitl_review_queue (
     approval_token_hash TEXT NOT NULL DEFAULT '',
     email_status TEXT NOT NULL DEFAULT 'NOT_SENT',
     email_error TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -262,6 +266,8 @@ class DatabaseManager:
                     ("approval_token_hash", "TEXT NOT NULL DEFAULT ''"),
                     ("email_status", "TEXT NOT NULL DEFAULT 'NOT_SENT'"),
                     ("email_error", "TEXT NOT NULL DEFAULT ''"),
+                    ("decided_by", "TEXT NOT NULL DEFAULT ''"),
+                    ("decided_at", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col_name not in cols:
                         conn.execute(
@@ -294,6 +300,12 @@ class DatabaseManager:
             with self.write_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(POSTGRES_SCHEMA_SQL)
+                    cur.execute(
+                        "ALTER TABLE hitl_review_queue ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT ''"
+                    )
+                    cur.execute(
+                        "ALTER TABLE hitl_review_queue ADD COLUMN IF NOT EXISTS decided_at TEXT NOT NULL DEFAULT ''"
+                    )
                 conn.commit()
             logger.info("Initialized/verified PostgreSQL schema.")
 

@@ -198,26 +198,49 @@ class HitlReviewQueue:
             reviewer_note=r.get("reviewer_note") or "",
             email_status=r.get("email_status") or "NOT_SENT",
             email_error=r.get("email_error") or "",
+            decided_by=r.get("decided_by") or "",
+            decided_at=str(r.get("decided_at") or ""),
             created_at=str(r["created_at"]),
             updated_at=str(r["updated_at"]),
         )
 
-    def list_reviews(self, tenant_id: str, limit: int = 25) -> list[HitlReviewItem]:
+    def list_reviews(self, tenant_id: str | None = None, limit: int = 25) -> list[HitlReviewItem]:
         with self.db.write_connection() as conn:
-            rows = self.db.execute_fetchall(
-                conn,
-                """
-                SELECT * FROM hitl_review_queue
-                WHERE tenant_id = %s
-                ORDER BY created_at DESC
-                LIMIT %s
-                """,
-                (tenant_id, limit),
-            )
+            if tenant_id:
+                rows = self.db.execute_fetchall(
+                    conn,
+                    """
+                    SELECT * FROM hitl_review_queue
+                    WHERE tenant_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (tenant_id, limit),
+                )
+            else:
+                rows = self.db.execute_fetchall(
+                    conn,
+                    """
+                    SELECT * FROM hitl_review_queue
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
         return [self._row_to_item(r) for r in rows]
 
-    def get_public_status(self, tenant_id: str, review_id: str) -> HitlReviewStatusPublic | None:
-        """Return chat-safe live review status (only reveals approved_answer when APPROVED)."""
+    def get_public_status(
+        self,
+        tenant_id: str,
+        review_id: str,
+        requesting_user_id: str | None = None,
+        allow_any_user: bool = False,
+    ) -> HitlReviewStatusPublic | None:
+        """Return chat-safe live review status (only reveals approved_answer when APPROVED).
+
+        When `allow_any_user=False` and `requesting_user_id` is supplied, enforces that
+        only the user who owns the review can view its status or approved answer.
+        """
         with self.db.write_connection() as conn:
             row = self.db.execute_fetchone(
                 conn,
@@ -225,6 +248,8 @@ class HitlReviewQueue:
                 (review_id, tenant_id),
             )
         if not row:
+            return None
+        if not allow_any_user and requesting_user_id and row.get("user_id") != requesting_user_id:
             return None
         status = row["status"]
         return HitlReviewStatusPublic(
@@ -234,6 +259,8 @@ class HitlReviewQueue:
             reviewer_note=row.get("reviewer_note") or "",
             email_status=row.get("email_status") or "NOT_SENT",
             email_error=row.get("email_error") or "",
+            decided_by=row.get("decided_by") or "",
+            decided_at=str(row.get("decided_at") or ""),
             approved_answer=row["draft_answer"] if status == "APPROVED" else None,
             updated_at=str(row["updated_at"]),
         )
@@ -263,6 +290,7 @@ class HitlReviewQueue:
         decision: str,
         approval_token: str,
         reviewer_note: str = "",
+        decided_by: str = "",
     ) -> HitlReviewItem | None:
         """Approve or reject a PENDING_REVIEW item after constant-time token verification."""
         now = _now_iso()
@@ -289,10 +317,10 @@ class HitlReviewQueue:
                 conn,
                 """
                 UPDATE hitl_review_queue
-                SET status = %s, reviewer_note = %s, updated_at = %s
+                SET status = %s, reviewer_note = %s, decided_by = %s, decided_at = %s, updated_at = %s
                 WHERE review_id = %s AND tenant_id = %s
                 """,
-                (decision, reviewer_note, now, review_id, tenant_id),
+                (decision, reviewer_note, decided_by, now, now, review_id, tenant_id),
             )
             conn.commit()
             updated_row = self.db.execute_fetchone(

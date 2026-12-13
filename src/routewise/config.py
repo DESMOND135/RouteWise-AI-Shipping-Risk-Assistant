@@ -130,9 +130,12 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = Field(default=120, ge=1, le=10080)
     local_session_ttl_hours: int = Field(default=12, ge=1, le=168)
-    # Optional JSON map {"user1": "...", "user2": "...", "user3": "...", "user4": "..."}
+    # Optional JSON map {"admin": "...", "user1": "...", "user2": "...", "user3": "...", "user4": "..."}
     # set via hosting platform secrets for online deployments (never committed to Git).
     demo_user_passwords_json: str = ""
+    # Optional JSON map {"reviewer2": "strong-password", ...} to authorize additional
+    # trusted human reviewers (role="reviewer") without sharing the administrator password.
+    extra_reviewers_json: str = ""
     local_creds_json_path: str = ".routewise_local/local_dev_credentials.json"
     local_creds_txt_path: str = ".routewise_local/LOCAL_DEV_TEST_CREDENTIALS.txt"
     local_jwt_secret_path: str = ".routewise_local/jwt_dev_secret.key"

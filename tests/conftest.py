@@ -65,7 +65,16 @@ def api_client(test_settings: Settings):
         )
         assert login_resp.status_code == 200
         token = login_resp.json()["session_token"]
-        # Attach default authenticated user1 session header (individual tests can override/clear)
+
+        admin_resp = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": creds["admin"]},
+        )
+        assert admin_resp.status_code == 200
+        admin_token = admin_resp.json()["session_token"]
+
+        # Attach default authenticated user1 session header (ordinary user) + admin_headers helper
         client.headers.update({"Authorization": f"Bearer {token}"})
+        client.admin_headers = {"Authorization": f"Bearer {admin_token}"}  # type: ignore[attr-defined]
         client.dev_passwords = creds  # type: ignore[attr-defined]
         yield client

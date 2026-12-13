@@ -145,6 +145,8 @@ class HitlReviewItem(BaseModel):
     reviewer_note: str = ""
     email_status: str = "NOT_SENT"
     email_error: str = ""
+    decided_by: str = ""
+    decided_at: str = ""
     created_at: str
     updated_at: str
 
@@ -158,6 +160,8 @@ class HitlReviewStatusPublic(BaseModel):
     reviewer_note: str = ""
     email_status: str = "NOT_SENT"
     email_error: str = ""
+    decided_by: str = ""
+    decided_at: str = ""
     approved_answer: str | None = None
     updated_at: str
 
