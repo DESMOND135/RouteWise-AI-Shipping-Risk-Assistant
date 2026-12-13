@@ -97,8 +97,19 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Shipment Tool** | [shipment_tool.py](src/routewise/tools/shipment_tool.py) | **Live Neon PostgreSQL** holding **7 fictional dairy shipments** (`SHP-2026-1001`..`1005` for `tenant-acme`; `SHP-2026-2001`..`2002` for `tenant-globex`). | `DATABASE_URL` (Neon Free) |
 | **Compliance RAG Tool** | [compliance_tool.py](src/routewise/tools/compliance_tool.py) | **Live in-container hybrid index** of **4 fictional dairy compliance PDFs** (`data/compliance_docs/`, 11 pages, 18 chunks). | None |
-| **Weather Tool** | [weather_tool.py](src/routewise/tools/weather_tool.py) | **Mock** by default (`WEATHER_PROVIDER=mock`, clearly labelled). Also supports local stdio **MCP server** (`weather_mcp_server.py`, mock forecasts), optional free `open_meteo` (no key), and optional `openweathermap`. | None for mock / MCP / Open-Meteo; optional `OPENWEATHER_API_KEY` |
-| **Web Search Tool** | [web_search_tool.py](src/routewise/tools/web_search_tool.py) | **Mock** by default (`WEB_SEARCH_PROVIDER=mock`, clearly labelled). Optional live **Tavily** integration (`WEB_SEARCH_PROVIDER=tavily`). | Optional `TAVILY_API_KEY` |
+| **Weather Tool** | [weather_tool.py](src/routewise/tools/weather_tool.py) | **Mock enabled online & locally** (`WEATHER_PROVIDER=mock`, `is_mock=True`, clearly labelled). Code also implements optional local stdio **MCP** (`weather_mcp_server.py`, mock data), optional free **Open-Meteo** live REST API (no key, 11 ports), and optional **OpenWeatherMap** live REST API. | None for mock / MCP / Open-Meteo; optional `OPENWEATHER_API_KEY` |
+| **Web Search Tool** | [web_search_tool.py](src/routewise/tools/web_search_tool.py) | **Mock enabled online & locally** (`WEB_SEARCH_PROVIDER=mock`, `is_mock=True`, labelled `[MOCK WEB ADVISORY]`). Optional live **Tavily** integration is implemented in code (`WEB_SEARCH_PROVIDER=tavily`) but **not enabled**. | Optional `TAVILY_API_KEY` |
+
+### Web Search (Tavily) & Weather Tool Details
+
+- **Tavily Web Search (`web_search_tool.py`):**
+  - *Current status:* **Implemented in code, not enabled.** Both local `.env` and Render use `WEB_SEARCH_PROVIDER=mock`, returning fictional `[MOCK WEB ADVISORY]` results with `example.invalid` URLs at zero cost.
+  - *How to enable live Tavily:* Create a free account at https://tavily.com, set `WEB_SEARCH_PROVIDER=tavily` and `TAVILY_API_KEY` in Render Environment (or local `.env`), and restart. If the key is missing/placeholder, the tool safely falls back to `[MOCK FALLBACK]` sample advisories.
+  - *How to verify which source ran:* Sign in as `admin` → **Admin / Reviewer View → Chat Assistant → Developer Diagnostics** under any answer to check `tool_name`, `is_mock` (`True` = mock, `False` = live Tavily), and `summary` (also logged in Render Logs).
+- **Weather Tool (`weather_tool.py`):**
+  - *Current status:* **Mock enabled (`WEATHER_PROVIDER=mock`, `is_mock=True`).** Free with zero external API calls or rate limits.
+  - *MCP vs. Direct API:* In `mock` mode it uses a direct local lookup. `WEATHER_PROVIDER=mcp` (implemented and unit-tested locally, not enabled online) invokes the local stdio FastMCP server ([weather_mcp_server.py](src/routewise/mcp_servers/weather_mcp_server.py)), which also returns mock port weather. `open_meteo` (free, no API key, non-commercial fair-use terms at https://open-meteo.com/en/terms) and `openweathermap` connect **directly** to their HTTPS REST APIs (not via MCP) and are implemented in code but not yet enabled online.
+  - *Unknown locations & API failures:* Unrecognized ports fall back to a clearly labelled mock forecast in `mock`, `mcp`, and `open_meteo` (outside its 11-port coordinate map). If `mcp` fails, it logs a warning and falls back to mock weather; if `open_meteo` or `openweathermap` times out (`> 8s`) or errors, the orchestrator catches the failure safely, adds a **Service Warnings** notice, skips caching, and flags the response for human review.
 
 ### Document Processing & RAG Pipeline
 
