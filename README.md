@@ -11,6 +11,7 @@ RouteWise AI is an **online maritime dairy-shipping risk assistant** designed fo
 | **Streamlit Frontend (`app.py`)** | Streamlit Community Cloud (Free) | https://routewise-ai-shipping.streamlit.app |
 | **FastAPI Backend (`main.py`)** | Render Free Web Service (Docker) | https://routewise-ai-backend.onrender.com/health |
 | **Persistent PostgreSQL** | Neon Serverless PostgreSQL (Free, AWS `us-east-1`) | Private connection via Render Secrets |
+| **Observability Dashboard** | Grafana Cloud Free (Hosted Prometheus, `eu-west-4`) | https://narrowpillar1616.grafana.net/d/routewise-ai-observability/routewise-ai-e28094-observability-dashboard *(Grafana sign-in required)* |
 
 - **Access:** Sign-in is required (HS256 JWT, four fictional demo accounts `user1`–`user4`). Demo passwords are **never** stored in this repository.
 - **Free-tier wake time:** The Render free backend sleeps after ~15 minutes of inactivity; the first request after sleep can take ~50 seconds.
@@ -224,19 +225,16 @@ RouteWise separates **quantitative service metrics** (Prometheus + Grafana), **d
    - **`GET /metrics` is strictly protected** (never exposed publicly): it requires either a dedicated `METRICS_BEARER_TOKEN` (`Bearer` or HTTP Basic Auth) or a verified `admin` JWT (`401` unauthenticated, `403` for ordinary users and non-admin reviewers).
    - **Outbound HTTPS Push to Grafana Cloud Free (`GrafanaCloudMetricsPusher`):** Because Render Free sleeps after 15 minutes of inactivity (and external scraping would keep it awake 24/7), FastAPI pushes registered Prometheus samples over outbound HTTPS (`POST <GRAFANA_CLOUD_PUSH_URL>` using Influx Line Protocol with field `value` so Grafana Cloud Mimir preserves exact Prometheus metric names) every `30s` and right after chat completions when configured.
 
-3. **How to Connect & Open the Grafana Cloud Free Dashboard (No Credit Card):**
-   - Sign up for **Grafana Cloud Free** at https://grafana.com/auth/sign-up/create-user → open **My Account → Prometheus → Details** to note your **Prometheus Host URL** and **Instance / User ID**, and generate an **Access Policy Token** with `metrics:write` scope.
-   - In **Render → `routewise-ai-backend` → Environment**, set (directly in Render, never in Git):
-     - `GRAFANA_CLOUD_PUSH_URL` = `https://<your-prometheus-host>.grafana.net/api/v1/push/influx/write`
-     - `GRAFANA_CLOUD_INSTANCE_ID` = `<your-numeric-instance-id>`
-     - `GRAFANA_CLOUD_API_TOKEN` = `<your-glc-token>`
-   - Open your Grafana Cloud instance (`https://<your-stack>.grafana.net`) → **Dashboards → New → Import** → upload [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json) → select your built-in `grafanacloud-*-prom` Prometheus data source → click **Import**.
+3. **How the Live Grafana Cloud Dashboard Is Connected & How to View It:**
+   - **Connected live on Render:** `routewise-ai-backend` pushes registered Prometheus metrics every `30s` (and immediately after chat requests) over HTTPS to Grafana Cloud Hosted Prometheus (`GRAFANA_CLOUD_PUSH_URL`, `GRAFANA_CLOUD_INSTANCE_ID`, and `GRAFANA_CLOUD_API_TOKEN` configured in Render Environment Secrets; `/health` confirms `Grafana Cloud HTTPS push (verified, every 30s)`).
+   - **Open the live dashboard:** Sign in to Grafana Cloud and open https://narrowpillar1616.grafana.net/d/routewise-ai-observability/routewise-ai-e28094-observability-dashboard (or from the left menu choose **Dashboards → RouteWise AI — Observability Dashboard**).
+   - **To reproduce on another Grafana stack:** Create a free Grafana Cloud account → **Prometheus → Details** (copy Prometheus Host URL + numeric Instance ID, create an Access Policy Token with `metrics:write`) → set `GRAFANA_CLOUD_PUSH_URL=https://<prometheus-host>.grafana.net/api/v1/push/influx/write`, `GRAFANA_CLOUD_INSTANCE_ID`, and `GRAFANA_CLOUD_API_TOKEN` in Render → **Dashboards → New → Import** → upload [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json) and select your `grafanacloud-*-prom` data source.
 
 4. **Platform Metrics on Free Plans (Honest Limitations & Where to View Them Instead):**
    - **Render CPU & Memory:** **Not connected to Grafana** — Render's OpenTelemetry *Metrics Stream* requires a paid Render Pro/Organization workspace. View live CPU and memory charts for free inside **Render Dashboard → `routewise-ai-backend` → Metrics**.
    - **Neon PostgreSQL Metrics:** **Not connected to Grafana** — Neon's external OTel/Datadog export requires a paid Neon Scale+ plan. View connection, compute, and storage charts for free inside **Neon Console → `routewise-ai` → Monitoring**.
    - **Streamlit Community Cloud Frontend:** **Not connected to Grafana** — Streamlit Community Cloud does not expose Prometheus/OTel metrics. View container logs and viewer analytics inside **Streamlit Cloud → Manage app**.
-   - **Implemented & tested vs. pending your setup:** FastAPI Prometheus instrumentation, protected `GET /metrics`, verified LLM token extraction, `GrafanaCloudMetricsPusher`, and the 9-panel dashboard JSON are implemented and tested; live Grafana Cloud ingestion starts once you enter your own free Grafana Cloud credentials in Render Environment.
+   - **Verified live vs. reset behavior:** All 9 FastAPI/LangGraph/Groq panels in Grafana Cloud are connected and verified receiving live data (`HTTP requests`, `4xx/5xx errors`, `latency p50/p95`, `tool calls`, `cache HIT/MISS`, `guardrail blocks`, `HITL reviews`, and `Groq input/output tokens`). Note that counters accumulate per Render container lifecycle and reset to `0` when Render restarts or wakes from a 15-minute idle sleep (PromQL `rate()` handles counter resets automatically).
 
 ### Evaluation Results (Measured — Fictional Dairy Dataset)
 
