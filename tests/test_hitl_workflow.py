@@ -228,6 +228,81 @@ def test_extra_trusted_reviewer_account_can_approve_without_admin_password(tmp_p
         assert dec.json()["decided_at"] != ""
 
 
+def test_admin_portal_decision_for_user2_without_user2_password(api_client):
+    """Admin can find and decide user2's pending review via /admin-decision; ordinary users are blocked."""
+    u2 = api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "user2", "password": api_client.dev_passwords["user2"]},
+    )
+    u2_hdr = {"Authorization": f"Bearer {u2.json()['session_token']}"}
+    u3 = api_client.post(
+        "/api/v1/auth/login",
+        json={"username": "user3", "password": api_client.dev_passwords["user3"]},
+    )
+    u3_hdr = {"Authorization": f"Bearer {u3.json()['session_token']}"}
+
+    # 1. user2 triggers pending human review (SHP-2026-1003)
+    chat = api_client.post(
+        "/api/v1/chat",
+        headers=u2_hdr,
+        json={
+            "message": "Assess the cold-chain risk, compliance SOP rules, and port weather for yoghurt shipment SHP-2026-1003.",
+            "bypass_cache": True,
+        },
+    )
+    assert chat.status_code == 200
+    rev_id = chat.json()["hitl"]["review_id"]
+    assert rev_id
+
+    # 2. Unauthenticated -> 401; ordinary users (user2 & user3) -> 403
+    assert api_client.post(
+        f"/api/v1/reviews/{rev_id}/admin-decision?tenant_id=tenant-acme",
+        headers={"Authorization": ""},
+        json={"decision": "APPROVED"},
+    ).status_code == 401
+    assert api_client.post(
+        f"/api/v1/reviews/{rev_id}/admin-decision?tenant_id=tenant-acme",
+        headers=u2_hdr,
+        json={"decision": "APPROVED"},
+    ).status_code == 403
+    assert api_client.post(
+        f"/api/v1/reviews/{rev_id}/admin-decision?tenant_id=tenant-acme",
+        headers=u3_hdr,
+        json={"decision": "APPROVED"},
+    ).status_code == 403
+
+    # 3. Admin finds user2's pending review in GET /api/v1/reviews and approves it
+    revs = api_client.get("/api/v1/reviews", headers=api_client.admin_headers).json()
+    match = next(r for r in revs if r["review_id"] == rev_id)
+    assert match["user_id"] == "user2"
+    assert match["status"] == "PENDING_REVIEW"
+
+    dec = api_client.post(
+        f"/api/v1/reviews/{rev_id}/admin-decision?tenant_id=tenant-acme",
+        headers=api_client.admin_headers,
+        json={"decision": "APPROVED", "reviewer_note": "Approved from Admin Review Portal."},
+    )
+    assert dec.status_code == 200
+    assert dec.json()["status"] == "APPROVED"
+    assert dec.json()["decided_by"] == "admin"
+    assert dec.json()["decided_at"] != ""
+
+    # 4. Replay blocked (409)
+    assert api_client.post(
+        f"/api/v1/reviews/{rev_id}/admin-decision?tenant_id=tenant-acme",
+        headers=api_client.admin_headers,
+        json={"decision": "REJECTED"},
+    ).status_code == 409
+
+    # 5. user2 sees APPROVED + approved answer; user3 is denied (404)
+    pub_u2 = api_client.get(f"/api/v1/reviews/{rev_id}/status", headers=u2_hdr).json()
+    assert pub_u2["status"] == "APPROVED"
+    assert pub_u2["approved_answer"] is not None
+    assert "SHP-2026-1003" in pub_u2["approved_answer"]
+    assert pub_u2["decided_by"] == "admin"
+    assert api_client.get(f"/api/v1/reviews/{rev_id}/status", headers=u3_hdr).status_code == 404
+
+
 def test_hitl_smtp_failure_is_graceful_and_preserves_review_item(tmp_path: Path):
     """If SMTP cannot send (missing credentials), chat still succeeds and review stays PENDING_REVIEW."""
     import json

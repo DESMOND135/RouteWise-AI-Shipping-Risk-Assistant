@@ -43,6 +43,7 @@ from routewise.schemas import (
     ConversationDetail,
     ConversationListItem,
     HealthResponse,
+    HitlAdminDecisionRequest,
     HitlDecisionRequest,
     HitlReviewItem,
     HitlReviewStatusPublic,
@@ -532,6 +533,37 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             )
         except ReviewAuthorizationError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ReviewAlreadyDecidedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Review item not found for this organization.")
+        return updated
+
+    @app.post(
+        "/api/v1/reviews/{review_id}/admin-decision",
+        response_model=HitlReviewItem,
+        tags=["hitl"],
+    )
+    async def admin_decide_review(
+        review_id: str,
+        body: HitlAdminDecisionRequest,
+        request: Request,
+        tenant_id: str = Query(default="tenant-acme"),
+    ) -> HitlReviewItem:
+        """Approve/reject from the signed-in Admin Review Portal (strictly admin/reviewer JWT)."""
+        c = _container(request)
+        sess = _require_reviewer_session(request)
+        t_id = validate_identifier(tenant_id, "tenant_id")
+        r_id = validate_identifier(review_id, "review_id")
+        try:
+            updated = c.hitl_queue.record_decision(
+                tenant_id=t_id,
+                review_id=r_id,
+                decision=body.decision,
+                reviewer_note=body.reviewer_note,
+                decided_by=sess.username,
+                require_token=False,
+            )
         except ReviewAlreadyDecidedError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not updated:

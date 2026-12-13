@@ -277,6 +277,7 @@ def _render_local_login_screen() -> None:
 
     with col_form:
         st.subheader("Sign In")
+        epoch = int(st.session_state.get("session_epoch", 0))
         if is_local:
             selected_label = st.selectbox(
                 "Select Local Test User",
@@ -285,42 +286,52 @@ def _render_local_login_screen() -> None:
                 key="login_user_picker",
             )
             picked_username = labels[selected_label]
-            username_input = st.text_input(
-                "Username",
-                value=picked_username,
-                key=f"login_username_{picked_username}",
-            )
-            password_input = st.text_input(
-                "Password",
-                type="password",
-                placeholder="Paste the local test password for this user",
-                key=f"login_password_{picked_username}",
-            )
+            with st.form(f"local_login_form_{picked_username}_{epoch}", clear_on_submit=False):
+                username_input = st.text_input(
+                    "Username",
+                    value=picked_username,
+                    key=f"login_username_{picked_username}",
+                )
+                password_input = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Paste the local test password for this user",
+                    key=f"login_password_{picked_username}",
+                )
+                submitted = st.form_submit_button(
+                    "Sign In",
+                    type="primary",
+                    use_container_width=True,
+                )
         else:
-            username_input = st.text_input(
-                "Username",
-                placeholder="e.g., user1",
-                key="login_username_hosted",
-            )
-            password_input = st.text_input(
-                "Password",
-                type="password",
-                placeholder="Enter your demo password",
-                key="login_password_hosted",
-            )
-
-        submitted = st.button(
-            "Sign In",
-            key="local_login_submit",
-            type="primary",
-            use_container_width=True,
-        )
+            with st.form(f"hosted_login_form_{epoch}", clear_on_submit=False):
+                username_input = st.text_input(
+                    "Username",
+                    placeholder="e.g., user1 or admin",
+                    key=f"login_username_hosted_{epoch}",
+                )
+                password_input = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Enter your password and press Enter or click Sign In",
+                    key=f"login_password_hosted_{epoch}",
+                )
+                submitted = st.form_submit_button(
+                    "Sign In",
+                    type="primary",
+                    use_container_width=True,
+                )
 
         if submitted:
+            clean_user = (username_input or "").strip()
+            clean_pw = (password_input or "").strip()
+            if not clean_user or not clean_pw:
+                st.error("Please enter both your username and password.")
+                return
             try:
                 code, body = _post_json(
                     "/api/v1/auth/login",
-                    {"username": username_input.strip(), "password": password_input},
+                    {"username": clean_user, "password": clean_pw},
                     token="",
                 )
             except Exception:
@@ -1082,11 +1093,16 @@ def main() -> None:
             dev_mode=False,
         )
     else:
-        tab_chat, tab_shipments, tab_hitl, tab_eval = st.tabs(
+        reviews = _get_json("/api/v1/reviews", token=session_token) or []
+        pending_reviews = [r for r in reviews if r.get("status") == "PENDING_REVIEW"]
+        decided_reviews = [r for r in reviews if r.get("status") != "PENDING_REVIEW"]
+        pending_label = f"Human Review Queue ({len(pending_reviews)} Pending)"
+
+        tab_hitl, tab_chat, tab_shipments, tab_eval = st.tabs(
             [
+                pending_label,
                 "Chat Assistant",
                 "Shipment Records (Fictional)",
-                "Human Review Queue (Admin)",
                 "Evaluation Results",
             ]
         )
@@ -1117,10 +1133,14 @@ def main() -> None:
                 st.info("No shipments available or backend unreachable.")
 
         with tab_hitl:
-            st.info(
-                "Token-protected local review queue. Approving or rejecting requires the "
-                "one-time cryptographic approval token sent to the configured `REVIEWER_EMAIL` "
-                "(or logged to the Simulated Email Outbox below when `EMAIL_PROVIDER=simulated`)."
+            col_hdr, col_ref = st.columns([4, 1])
+            col_hdr.subheader(f"Pending Human Reviews ({len(pending_reviews)})")
+            if col_ref.button("Refresh Queue", use_container_width=True):
+                st.rerun()
+            st.caption(
+                f"Signed in as authorized reviewer `{username}` (`{user_role}`). "
+                "You can review and approve/reject pending requests directly here or via the "
+                "protected email link — ordinary users cannot access this queue."
             )
 
             sim_box = _get_json("/api/v1/reviews/simulated-emails", token=session_token)
@@ -1128,10 +1148,6 @@ def main() -> None:
                 with st.expander(
                     f"Simulated Reviewer Email Outbox ({len(sim_box['emails'])})", expanded=False
                 ):
-                    st.caption(
-                        "Local simulation (`EMAIL_PROVIDER=simulated`). Switch to `EMAIL_PROVIDER=smtp` "
-                        "in `.env` with a Gmail App Password to send real emails."
-                    )
                     for mail in sim_box["emails"][:5]:
                         st.markdown(
                             f"- **`{mail['review_id']}`** → `{mail['to']}` | `{mail['subject']}`  \n"
@@ -1139,68 +1155,83 @@ def main() -> None:
                         )
                         st.code(mail["body"], language="text")
 
-            reviews = _get_json("/api/v1/reviews", token=session_token) or []
-            if not reviews:
-                st.info("No flagged responses pending review for this organization.")
-            for rev in reviews:
+            if not pending_reviews:
+                st.success("No pending human reviews right now.")
+            for rev in pending_reviews:
                 with st.container(border=True):
                     st.markdown(
-                        f"**`{rev['review_id']}`** — Status: `{rev['status']}` | "
+                        f"**`{rev['review_id']}`** — Status: `PENDING_REVIEW` | "
+                        f"Requested by: **`{rev['user_id']}`** (`{rev['tenant_id']}`) | "
                         f"Email: `{rev.get('email_status', 'NOT_SENT')}` | "
-                        f"User: `{rev['user_id']}` | Conv: `{rev['conversation_id']}`"
+                        f"Created: `{rev['created_at']}`"
                     )
                     if rev.get("email_error"):
                         st.caption(f"Email warning: `{rev['email_error']}`")
-                    st.markdown(f"**Question:** {rev['question']}")
-                    st.markdown("**Triggers:** " + "; ".join(rev.get("risk_reasons", [])))
-                    with st.expander("View Draft Answer"):
+                    st.markdown(f"**User Request:** {rev['question']}")
+                    st.markdown("**Why Review Is Needed:**")
+                    for reason in rev.get("risk_reasons", []):
+                        st.markdown(f"- {reason}")
+                    st.markdown("**Proposed Assistant Answer:**")
+                    with st.container(border=True):
                         st.markdown(rev["draft_answer"])
-                    if rev["status"] == "PENDING_REVIEW":
-                        tok = st.text_input(
-                            "One-time Approval Token (from reviewer email)",
-                            type="password",
-                            key=f"tok_{rev['review_id']}",
+
+                    note = st.text_input(
+                        "Reviewer note (shown to the user after approval or rejection)",
+                        key=f"note_{rev['review_id']}",
+                        placeholder="e.g., Verified cold-chain SOP and reefer contingency.",
+                    )
+                    c1, c2 = st.columns(2)
+                    if c1.button(
+                        "Approve Response",
+                        key=f"approve_{rev['review_id']}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        code, body = _post_json(
+                            f"/api/v1/reviews/{rev['review_id']}/admin-decision",
+                            {"decision": "APPROVED", "reviewer_note": note},
+                            params={"tenant_id": rev["tenant_id"]},
+                            token=session_token,
                         )
-                        note = st.text_input("Reviewer note", key=f"note_{rev['review_id']}")
-                        c1, c2 = st.columns(2)
-                        if c1.button("Approve", key=f"approve_{rev['review_id']}"):
-                            code, body = _post_json(
-                                f"/api/v1/reviews/{rev['review_id']}/decision",
-                                {
-                                    "decision": "APPROVED",
-                                    "approval_token": tok,
-                                    "reviewer_note": note,
-                                },
-                                params={"tenant_id": rev["tenant_id"]},
-                                token=session_token,
+                        if code == 200:
+                            st.success(
+                                f"Approved `{rev['review_id']}`. `{rev['user_id']}` can now "
+                                "refresh their conversation to view the approved answer."
                             )
-                            if code == 200:
-                                st.success("Approved.")
-                                st.rerun()
-                            else:
-                                st.error(body.get("detail", f"Rejected request (HTTP {code})."))
-                        if c2.button("Reject", key=f"reject_{rev['review_id']}"):
-                            code, body = _post_json(
-                                f"/api/v1/reviews/{rev['review_id']}/decision",
-                                {
-                                    "decision": "REJECTED",
-                                    "approval_token": tok,
-                                    "reviewer_note": note,
-                                },
-                                params={"tenant_id": rev["tenant_id"]},
-                                token=session_token,
+                            st.rerun()
+                        else:
+                            st.error(body.get("detail", f"Request failed (HTTP {code})."))
+                    if c2.button(
+                        "Reject Response",
+                        key=f"reject_{rev['review_id']}",
+                        use_container_width=True,
+                    ):
+                        code, body = _post_json(
+                            f"/api/v1/reviews/{rev['review_id']}/admin-decision",
+                            {"decision": "REJECTED", "reviewer_note": note},
+                            params={"tenant_id": rev["tenant_id"]},
+                            token=session_token,
+                        )
+                        if code == 200:
+                            st.warning(
+                                f"Rejected `{rev['review_id']}`. `{rev['user_id']}` will see "
+                                "a clear rejection notice in their conversation."
                             )
-                            if code == 200:
-                                st.warning("Rejected.")
-                                st.rerun()
-                            else:
-                                st.error(body.get("detail", f"Rejected request (HTTP {code})."))
-                    else:
+                            st.rerun()
+                        else:
+                            st.error(body.get("detail", f"Request failed (HTTP {code})."))
+
+            if decided_reviews:
+                with st.expander(f"Decided Reviews History ({len(decided_reviews)})", expanded=False):
+                    for rev in decided_reviews:
                         who = rev.get("decided_by") or "authorized reviewer"
                         when = rev.get("decided_at") or rev.get("updated_at")
-                        st.caption(f"Decided by `{who}` at `{when}`")
-                        if rev.get("reviewer_note"):
-                            st.caption(f"Reviewer note: {rev['reviewer_note']}")
+                        st.markdown(
+                            f"- **`{rev['review_id']}`** — `{rev['status']}` by `{who}` at `{when}` | "
+                            f"User: `{rev['user_id']}` (`{rev['tenant_id']}`)  \n"
+                            f"  Question: *{rev['question']}*"
+                            + (f"  \n  Note: {rev['reviewer_note']}" if rev.get("reviewer_note") else "")
+                        )
 
         with tab_eval:
             _render_evaluation_results_tab()

@@ -177,6 +177,13 @@ class HitlDecisionRequest(BaseModel):
     reviewer_note: str = Field(default="", max_length=1000)
 
 
+class HitlAdminDecisionRequest(BaseModel):
+    """Decision payload for an already-authenticated admin/reviewer inside the Admin Review Portal."""
+
+    decision: Literal["APPROVED", "REJECTED"]
+    reviewer_note: str = Field(default="", max_length=1000)
+
+
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)

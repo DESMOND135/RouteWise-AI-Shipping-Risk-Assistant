@@ -288,11 +288,17 @@ class HitlReviewQueue:
         tenant_id: str,
         review_id: str,
         decision: str,
-        approval_token: str,
+        approval_token: str = "",
         reviewer_note: str = "",
         decided_by: str = "",
+        require_token: bool = True,
     ) -> HitlReviewItem | None:
-        """Approve or reject a PENDING_REVIEW item after constant-time token verification."""
+        """Approve or reject a PENDING_REVIEW item.
+
+        When `require_token=True` (email-link flow), verifies the per-review cryptographic
+        approval token in constant time. When `require_token=False` (authenticated Admin
+        Review Portal flow), authorization is enforced by the verified admin/reviewer JWT.
+        """
         now = _now_iso()
         with self.db.write_connection() as conn:
             row = self.db.execute_fetchone(
@@ -303,10 +309,11 @@ class HitlReviewQueue:
             if not row:
                 return None
 
-            stored_hash = row.get("approval_token_hash") or ""
-            provided_hash = _hash_token((approval_token or "").strip())
-            if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
-                raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
+            if require_token:
+                stored_hash = row.get("approval_token_hash") or ""
+                provided_hash = _hash_token((approval_token or "").strip())
+                if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
+                    raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
 
             if row["status"] != "PENDING_REVIEW":
                 raise ReviewAlreadyDecidedError(

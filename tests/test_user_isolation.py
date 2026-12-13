@@ -314,7 +314,7 @@ def test_streamlit_ui_four_user_login_logout_and_strict_chat_isolation(api_clien
         picker.select(matching_opt).run()
         at.text_input(key=f"login_username_{username}").set_value(username).run()
         at.text_input(key=f"login_password_{username}").set_value(password).run()
-        at.button(key="local_login_submit").click().run()
+        at.button[0].click().run()
 
     with patch.object(httpx, "Client", _FakeHttpxClient):
         at = AppTest.from_file("app.py", default_timeout=20)
