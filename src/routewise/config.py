@@ -26,9 +26,16 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Application
+    # Application & Logging
+    # By default (`log_to_file=None`), rotating file logging to `logs/routewise.log` is
+    # enabled automatically in local runs (`app_env == "local"`) and disabled in hosted
+    # container deployments (`app_env != "local"`), while stdout logging stays on everywhere.
     app_env: str = "local"
     log_level: str = "INFO"
+    log_to_file: bool | None = None
+    log_file_path: str = "logs/routewise.log"
+    log_file_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    log_file_backup_count: int = Field(default=3, ge=1, le=20)
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"
@@ -150,6 +157,15 @@ class Settings(BaseSettings):
 
     def resolved_local_jwt_secret_path(self) -> Path:
         p = Path(self.local_jwt_secret_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    def effective_log_to_file(self) -> bool:
+        if self.log_to_file is not None:
+            return bool(self.log_to_file)
+        return self.app_env.strip().lower() == "local"
+
+    def resolved_log_file_path(self) -> Path:
+        p = Path(self.log_file_path)
         return p if p.is_absolute() else PROJECT_ROOT / p
 
     def parsed_cors_origins(self) -> list[str]:

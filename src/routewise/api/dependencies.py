@@ -48,7 +48,13 @@ class AppContainer:
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
     cfg = settings or get_settings()
-    configure_logging(cfg.log_level)
+    configure_logging(
+        level=cfg.log_level,
+        log_to_file=cfg.effective_log_to_file(),
+        log_file_path=cfg.resolved_log_file_path(),
+        max_bytes=cfg.log_file_max_bytes,
+        backup_count=cfg.log_file_backup_count,
+    )
     langsmith_enabled = configure_langsmith(cfg)
 
     db = DatabaseManager(cfg)

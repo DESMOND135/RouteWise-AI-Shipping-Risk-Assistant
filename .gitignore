@@ -17,7 +17,9 @@ ENV/
 *.pem
 *.key
 
-# Local demo credentials & runtime state (NEVER commit!)
+# Local demo credentials, rotating application logs & runtime state (NEVER commit!)
+logs/
+*.log
 local_credentials/
 .routewise_local/
 *.db

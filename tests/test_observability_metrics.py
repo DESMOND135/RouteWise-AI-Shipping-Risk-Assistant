@@ -153,3 +153,58 @@ def test_grafana_cloud_influx_pusher_and_dashboard_json(test_settings: Settings,
         "routewise_llm_tokens_total",
     ):
         assert expected_metric in exprs
+
+
+def test_local_rotating_log_file_and_secret_scrubbing(tmp_path: Path):
+    from routewise.observability.logging_config import configure_logging, get_logger
+
+    # 1. Production mode defaults to stdout-only (no local log file)
+    s_prod = Settings(app_env="production", jwt_secret_key="x" * 40)
+    assert s_prod.effective_log_to_file() is False
+
+    # 2. Local mode defaults to rotating file + stdout
+    s_local = Settings(app_env="local")
+    assert s_local.effective_log_to_file() is True
+
+    log_file = tmp_path / "logs" / "routewise.log"
+    configure_logging(
+        level="INFO",
+        log_to_file=True,
+        log_file_path=log_file,
+        max_bytes=1200,
+        backup_count=2,
+    )
+    test_log = get_logger("routewise.test_rotating")
+
+    # Emit lines with dummy secrets/JWT/DB URL/email to verify scrubbing + rotation
+    dummy_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    for i in range(15):
+        test_log.info(
+            "Event %d key=gsk_abcdefghijkl123456 resend=re_abcdefghijkl12345678 "
+            "grafana=glc_abcdefghijkl12345678 jwt=%s db=postgresql://u:SecretPw99@host/db "
+            "mail=alice@example.com",
+            i,
+            dummy_jwt,
+        )
+
+    # Release file handle cleanly before assertions / tmp_path cleanup on Windows
+    configure_logging(level="INFO", log_to_file=False)
+
+    assert log_file.exists()
+    rotated = tmp_path / "logs" / "routewise.log.1"
+    assert rotated.exists(), "Expected RotatingFileHandler to rotate once max_bytes was exceeded"
+
+    combined = log_file.read_text(encoding="utf-8") + rotated.read_text(encoding="utf-8")
+    assert "gsk_abcdefghijkl123456" not in combined
+    assert "re_abcdefghijkl12345678" not in combined
+    assert "glc_abcdefghijkl12345678" not in combined
+    assert dummy_jwt not in combined
+    assert "SecretPw99" not in combined
+    assert "alice@example.com" not in combined
+    assert "[REDACTED_GROQ_KEY]" in combined
+    assert "[REDACTED_RESEND_KEY]" in combined
+    assert "[REDACTED_GRAFANA_TOKEN]" in combined
+    assert "[REDACTED_JWT]" in combined
+    assert "[REDACTED_DB_CREDENTIALS]" in combined
+    assert "[REDACTED_EMAIL]" in combined
+

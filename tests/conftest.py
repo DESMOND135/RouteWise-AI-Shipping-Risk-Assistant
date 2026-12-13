@@ -22,6 +22,7 @@ from routewise.config import Settings
 def test_settings(tmp_path: Path) -> Settings:
     return Settings(
         app_env="local",
+        log_file_path=str(tmp_path / "logs" / "test_routewise.log"),
         storage_backend="sqlite",
         sqlite_db_path=str(tmp_path / "test_routewise.db"),
         vector_store_backend="local",
