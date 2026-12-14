@@ -181,9 +181,9 @@ All error paths sanitize outputs through `scrub_text()` so passwords, API keys, 
   - `GET /metrics` requires `METRICS_BEARER_TOKEN` or an `admin` JWT (`401` unauthenticated, `403` non-admin). Labels use only normalized route templates and bounded categories (never user, conversation, or shipment IDs).
   - `GrafanaCloudMetricsPusher` pushes metrics over HTTPS (`Influx Line Protocol` with field `value`) to Grafana Cloud Free (`https://narrowpillar1616.grafana.net/d/routewise-ai-observability/routewise-ai-e28094-observability-dashboard`), verified across all 9 panels.
   - **Free-plan platform metrics:** Render CPU/RAM (*Metrics Stream* requires Render Pro+), Neon Postgres metrics (OTel export requires Neon Scale+), and Streamlit Cloud metrics are not exported to Grafana; view them in **Render -> Metrics**, **Neon -> Monitoring**, and **Streamlit -> Manage app**.
-- **Application Logs ([src/routewise/observability/logging_config.py](src/routewise/observability/logging_config.py), [logs/routewise.log.example](logs/routewise.log.example)):**
+- **Application Logs ([logs/](logs/), [logs/README.md](logs/README.md), [src/routewise/observability/logging_config.py](src/routewise/observability/logging_config.py)):**
   - **Local rotating file + terminal:** Running locally (`APP_ENV=local`) writes single-line JSON logs to **both** terminal `stdout` and `logs/routewise.log` (`RotatingFileHandler`, `5 MB` max, `3` backups `routewise.log.1`–`.3`). Open it in VS Code, Notepad, or via `Get-Content logs\routewise.log -Tail 30`. The local file records **only local application runs**, never events from Render.
-  - **Why real logs are excluded & sanitized example in Git:** Real operational log files (`logs/*`, `*.log`, `*.log.*`) are excluded in [.gitignore](.gitignore) so local runtime activity, IP/session metadata, and operational diagnostics are never committed to version control. A tracked, sanitized example file at [logs/routewise.log.example](logs/routewise.log.example) demonstrates the exact JSON log format using fictional events.
+  - **Why real logs are excluded & sanitized `logs/` folder in Git:** Real operational log files (`logs/*`, `*.log`, `*.log.[0-9]*`) are excluded in [.gitignore](.gitignore) so local runtime activity, session metadata, and operational diagnostics are never committed to this public repository. The tracked [logs/](logs/) folder contains only [logs/README.md](logs/README.md) (log schema and viewing instructions) and [logs/routewise.log.example](logs/routewise.log.example) (fictional, sanitized JSON events).
   - **Deployed backend logs on Render (`APP_ENV=production`):** File logging defaults to `False`; logs write to container `stdout` and are viewed in **Render Dashboard -> `routewise-ai-backend` -> Logs** (~7-day rolling buffer) and **Streamlit -> Manage app** (ephemeral).
   - **Logs vs. Neon PostgreSQL:** Operational logs are **not** stored in Neon; Neon stores persistent shipments, `semantic_cache`, conversations, messages, agent state, users, and review records. `SecretScrubbingFilter` redacts API keys (`gsk_`, `sk-`, `lsv2_`, `tvly-`, `re_`, `glc_`, `AKIA`), JWTs, DB credentials, and PII, and raw chat messages are never logged.
 - **Measured Evaluation Results (Small Fictional Dairy Dataset):**
@@ -240,8 +240,9 @@ ROUTEWISE/
 ├── requirements-backend.txt                    # Full FastAPI backend runtime dependencies (Docker / Render)
 ├── requirements-dev.txt                        # Local development, CI, Pytest, Ruff, and RAGAS dependencies
 ├── .env.example                                # Placeholder-only environment template (no real secrets)
-├── .gitignore                                  # Excludes .env, logs/* (except routewise.log.example), local_credentials/, .routewise_local/
+├── .gitignore                                  # Excludes .env, logs/* (except README.md & routewise.log.example), local_credentials/
 ├── logs/
+│   ├── README.md                               # Guide to JSON log fields, local vs. Render log viewing, and gitignore safety
 │   └── routewise.log.example                   # Sanitized fictional JSON log sample (real logs/routewise.log* files are gitignored)
 ├── .streamlit/
 │   └── config.toml                             # Minimal visitor toolbar (toolbarMode="minimal", showErrorDetails="none")
@@ -367,7 +368,7 @@ ROUTEWISE/
 - [src/routewise/rag/](src/routewise/rag/) — Fault-tolerant offline `ingestion.py`, online `retriever.py`, `embeddings.py`, and `vector_store.py` (LocalHybrid + optional Weaviate).
 - [src/routewise/storage/](src/routewise/storage/) — `database.py` (SQLite `?mode=ro` and PostgreSQL auto-schema with `connect_timeout=10` and `read_only = True` shipment connections), `shipment_repo.py`, and `conversation_repo.py`.
 - [src/routewise/cache/semantic_cache.py](src/routewise/cache/semantic_cache.py) — Tenant/user-isolated semantic cache backed by PostgreSQL (`pgvector` HNSW cosine similarity on Neon) or local SQLite (plus optional Redis Stack and in-memory modes), with 90-day TTL expiry/cleanup, database trigger shipment invalidation, and SHA-256 compliance document invalidation.
-- [logs/routewise.log.example](logs/routewise.log.example) — Tracked, sanitized JSON log example demonstrating RouteWise log structure while real `logs/routewise.log*` files stay gitignored.
+- [logs/](logs/) ([logs/README.md](logs/README.md), [logs/routewise.log.example](logs/routewise.log.example)) — Tracked `logs/` directory containing the logging format guide and a sanitized JSON log example while real `logs/routewise.log*` files stay gitignored.
 - [src/routewise/security/guardrails.py](src/routewise/security/guardrails.py) — Input validation, prompt-injection / write-request / cross-user privacy blocking, and PII/secret redaction on fresh and cached outputs.
 - [src/routewise/hitl/](src/routewise/hitl/) — Dairy cold-chain escalation rules, RBAC + SHA-256 token-protected review queue (`review_queue.py`), and sanitized email notifier (`notifier.py`: simulated, Gmail SMTP, Resend HTTPS).
 - [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging to `stdout` and local rotating `logs/routewise.log` (`logging_config.py`), protected Prometheus metrics + Grafana Cloud HTTPS pusher (`metrics.py`), and optional anonymized LangSmith tracing (`tracing.py`).
