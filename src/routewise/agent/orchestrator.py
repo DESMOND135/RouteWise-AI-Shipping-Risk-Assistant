@@ -28,7 +28,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Any, Iterator, TypedDict
+from typing import TYPE_CHECKING, Any, Iterator, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -66,6 +66,9 @@ from routewise.tools.compliance_tool import ComplianceRAGTool
 from routewise.tools.shipment_tool import ShipmentTool
 from routewise.tools.weather_tool import WeatherTool
 from routewise.tools.web_search_tool import WebSearchTool
+
+if TYPE_CHECKING:
+    from routewise.observability.event_logger import ApplicationEventLogger
 
 logger = get_logger("routewise.agent.orchestrator")
 
@@ -173,6 +176,7 @@ class RouteWiseOrchestrator:
         semantic_cache: SemanticCache,
         hitl_queue: HitlReviewQueue,
         llm_gateway: LLMGateway,
+        event_logger: ApplicationEventLogger | None = None,
     ) -> None:
         self.settings = settings
         self.shipment_tool = shipment_tool
@@ -183,6 +187,7 @@ class RouteWiseOrchestrator:
         self.semantic_cache = semantic_cache
         self.hitl_queue = hitl_queue
         self.llm_gateway = llm_gateway
+        self.event_logger = event_logger
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rw-tool")
         self._graph = self._build_graph()
         self._prep_graph = self._build_prep_graph()
@@ -307,6 +312,17 @@ class RouteWiseOrchestrator:
                     "event": "guardrail_in_blocked",
                 },
             )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="guardrail",
+                    event_type="guardrail_input_blocked",
+                    severity="WARNING",
+                    request_id=state["request_id"],
+                    tenant_id=state["tenant_id"],
+                    user_id=state["user_id"],
+                    message=f"Input blocked by guardrails (flags={res.flags}).",
+                    details={"flags": list(res.flags), "pii_redacted": bool(res.pii_redacted)},
+                )
             return {
                 "input_allowed": False,
                 "input_flags": res.flags,
@@ -784,6 +800,21 @@ class RouteWiseOrchestrator:
                 duration_ms,
                 extra={"request_id": state["request_id"], "tool_name": tool_name, "status": "timeout"},
             )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="tool",
+                    event_type="tool_timeout",
+                    severity="ERROR",
+                    request_id=state["request_id"],
+                    tenant_id=state["tenant_id"],
+                    user_id=state["user_id"],
+                    message=f"Tool '{tool_name}' timed out after {duration_ms:.2f} ms.",
+                    details={
+                        "tool_name": tool_name,
+                        "latency_ms": duration_ms,
+                        "timeout_seconds": self.settings.tool_timeout_seconds,
+                    },
+                )
         except Exception as exc:
             duration_ms = round((time.perf_counter() - t0) * 1000, 2)
             record_tool_call(tool_name, "error", True, duration_ms)
@@ -808,6 +839,21 @@ class RouteWiseOrchestrator:
                     "status": "error",
                 },
             )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="tool",
+                    event_type="tool_error",
+                    severity="ERROR",
+                    request_id=state["request_id"],
+                    tenant_id=state["tenant_id"],
+                    user_id=state["user_id"],
+                    message=f"Tool '{tool_name}' failed ({type(exc).__name__}).",
+                    details={
+                        "tool_name": tool_name,
+                        "error_type": type(exc).__name__,
+                        "latency_ms": duration_ms,
+                    },
+                )
 
         return {
             "planned_tools": planned,
@@ -973,6 +1019,7 @@ class RouteWiseOrchestrator:
             question=state["sanitized_question"],
             draft_answer=state.get("draft_answer", ""),
             reasons=reasons,
+            request_id=state.get("request_id"),
         )
         return {"hitl_summary": summary.model_dump()}
 
@@ -982,6 +1029,18 @@ class RouteWiseOrchestrator:
         out_check = check_output(candidate, tenant_id=state["tenant_id"])
         if out_check.blocked:
             record_guardrail_block("output")
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="guardrail",
+                    event_type="guardrail_output_blocked",
+                    severity="WARNING",
+                    request_id=state.get("request_id"),
+                    tenant_id=state.get("tenant_id"),
+                    user_id=state.get("user_id"),
+                    message=f"Output blocked by guardrails (flags={out_check.flags}).",
+                    details={"flags": list(out_check.flags)},
+                    emit_to_stdout=True,
+                )
         return {
             "final_answer": out_check.safe_text,
             "output_flags": out_check.flags,

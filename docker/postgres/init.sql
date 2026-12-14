@@ -161,6 +161,30 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 5d. Selected Operational & Security Event Logs (30-day default retention, zero secrets/chat content)
+CREATE TABLE IF NOT EXISTS application_logs (
+    log_id BIGSERIAL PRIMARY KEY,
+    event_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    severity TEXT NOT NULL CHECK (severity IN ('INFO', 'WARNING', 'ERROR', 'CRITICAL')),
+    event_category TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    request_id TEXT,
+    tenant_id TEXT,
+    user_id TEXT,
+    message TEXT NOT NULL,
+    details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_logs_event_time
+    ON application_logs (event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_app_logs_type_time
+    ON application_logs (event_type, event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_app_logs_severity_time
+    ON application_logs (severity, event_time DESC);
+CREATE INDEX IF NOT EXISTS idx_app_logs_expires_at
+    ON application_logs (expires_at);
+
 CREATE OR REPLACE FUNCTION fn_invalidate_semantic_cache_on_shipment_change()
 RETURNS TRIGGER AS $$
 BEGIN

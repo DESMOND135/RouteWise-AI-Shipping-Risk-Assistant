@@ -22,6 +22,10 @@ services:
         value: production
       - key: STORAGE_BACKEND
         value: postgresql
+      - key: DB_EVENT_LOGGING_ENABLED
+        value: "true" # Non-blocking selected event logging to Neon PostgreSQL `application_logs`
+      - key: DB_EVENT_LOG_RETENTION_DAYS
+        value: "30" # Applies ONLY to `application_logs`, never shipments or conversations
       - key: DATABASE_URL
         sync: false # Paste Neon Free Tier PostgreSQL connection string (sslmode=require)
       - key: VECTOR_STORE_BACKEND

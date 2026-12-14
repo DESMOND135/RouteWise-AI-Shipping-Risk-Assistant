@@ -21,6 +21,7 @@ import hmac
 import json
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncIterator
@@ -87,6 +88,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             yield
         finally:
             container.metrics_pusher.stop()
+            container.event_logger.stop()
 
     app = FastAPI(
         title="RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant",
@@ -113,8 +115,20 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     def _container(request: Request) -> AppContainer:
         return request.app.state.container
 
+    def _route_template(request: Request) -> str:
+        route_obj = request.scope.get("route")
+        return getattr(route_obj, "path", None) or request.url.path or "/unmatched"
+
+    def _request_id(request: Request) -> str:
+        rid = getattr(request.state, "request_id", None)
+        if not rid:
+            rid = f"http-{uuid.uuid4().hex[:10]}"
+            request.state.request_id = rid
+        return str(rid)
+
     @app.middleware("http")
     async def prometheus_http_metrics_middleware(request: Request, call_next):
+        _request_id(request)
         t0 = time.perf_counter()
         status_code = 500
         try:
@@ -158,27 +172,104 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         token = _extract_session_token(request)
         sess: AuthSession = c.auth_service.verify_session(token)
         if sess.role not in ("admin", "reviewer"):
+            c.event_logger.record(
+                event_category="auth",
+                event_type="auth_forbidden",
+                severity="WARNING",
+                request_id=_request_id(request),
+                tenant_id=sess.tenant_id,
+                user_id=sess.username,
+                message=f"Forbidden reviewer/admin access attempt by role='{sess.role}'.",
+                details={"route": _route_template(request), "http_status": 403, "role": sess.role},
+                emit_to_stdout=True,
+            )
             raise HTTPException(
                 status_code=403,
                 detail="Access denied: administrator or reviewer authorization is required.",
             )
         return sess
 
+    def _require_admin_session(request: Request) -> AuthSession:
+        """Require an authenticated JWT session strictly with `admin` role."""
+        c = _container(request)
+        token = _extract_session_token(request)
+        sess: AuthSession = c.auth_service.verify_session(token)
+        if sess.role != "admin":
+            c.event_logger.record(
+                event_category="auth",
+                event_type="auth_forbidden",
+                severity="WARNING",
+                request_id=_request_id(request),
+                tenant_id=sess.tenant_id,
+                user_id=sess.username,
+                message=f"Forbidden administrator-only access attempt by role='{sess.role}'.",
+                details={"route": _route_template(request), "http_status": 403, "role": sess.role},
+                emit_to_stdout=True,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: administrator authorization is required.",
+            )
+        return sess
+
     @app.exception_handler(ValueError)
-    async def value_error_handler(_request: Request, exc: ValueError):
-        return JSONResponse(status_code=400, content={"detail": scrub_text(str(exc))})
+    async def value_error_handler(request: Request, exc: ValueError):
+        safe_detail = scrub_text(str(exc))
+        try:
+            _container(request).event_logger.record(
+                event_category="api",
+                event_type="api_validation_error",
+                severity="WARNING",
+                request_id=_request_id(request),
+                message=f"Validation error on {_route_template(request)}: {safe_detail[:180]}",
+                details={"route": _route_template(request), "http_status": 400},
+                emit_to_stdout=True,
+            )
+        except Exception:
+            pass
+        return JSONResponse(status_code=400, content={"detail": safe_detail})
 
     @app.exception_handler(InvalidCredentialsError)
     async def invalid_creds_handler(_request: Request, exc: InvalidCredentialsError):
         return JSONResponse(status_code=401, content={"detail": scrub_text(str(exc))})
 
     @app.exception_handler(SessionAuthenticationError)
-    async def session_auth_handler(_request: Request, exc: SessionAuthenticationError):
-        return JSONResponse(status_code=401, content={"detail": scrub_text(str(exc))})
+    async def session_auth_handler(request: Request, exc: SessionAuthenticationError):
+        safe_detail = scrub_text(str(exc))
+        try:
+            _container(request).event_logger.record(
+                event_category="auth",
+                event_type="auth_unauthorized",
+                severity="WARNING",
+                request_id=_request_id(request),
+                message=f"Unauthorized API request on {_route_template(request)}.",
+                details={"route": _route_template(request), "http_status": 401},
+                emit_to_stdout=True,
+            )
+        except Exception:
+            pass
+        return JSONResponse(status_code=401, content={"detail": safe_detail})
 
     @app.exception_handler(ConversationAccessError)
-    async def conversation_access_error_handler(_request: Request, exc: ConversationAccessError):
-        return JSONResponse(status_code=403, content={"detail": scrub_text(str(exc))})
+    async def conversation_access_error_handler(request: Request, exc: ConversationAccessError):
+        safe_detail = scrub_text(str(exc))
+        try:
+            _container(request).event_logger.record(
+                event_category="auth",
+                event_type="auth_forbidden",
+                severity="WARNING",
+                request_id=_request_id(request),
+                message=f"Forbidden cross-user conversation access attempt on {_route_template(request)}.",
+                details={
+                    "route": _route_template(request),
+                    "http_status": 403,
+                    "reason": "cross_user_conversation_denied",
+                },
+                emit_to_stdout=True,
+            )
+        except Exception:
+            pass
+        return JSONResponse(status_code=403, content={"detail": safe_detail})
 
     def _is_database_exception(exc: Exception) -> bool:
         if isinstance(exc, sqlite3.Error):
@@ -187,13 +278,27 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         return mod.startswith("psycopg")
 
     @app.exception_handler(Exception)
-    async def generic_error_handler(_request: Request, exc: Exception):
+    async def generic_error_handler(request: Request, exc: Exception):
+        err_name = type(exc).__name__
+        route_tpl = _route_template(request)
+        req_id = _request_id(request)
         if _is_database_exception(exc):
             logger.error(
                 "Database operation failed (%s)",
-                type(exc).__name__,
-                extra={"event": "database_error", "error_type": type(exc).__name__},
+                err_name,
+                extra={"request_id": req_id, "event": "database_error", "error_type": err_name},
             )
+            try:
+                _container(request).event_logger.record(
+                    event_category="api",
+                    event_type="api_database_error",
+                    severity="ERROR",
+                    request_id=req_id,
+                    message=f"Database error ({err_name}) on {route_tpl}.",
+                    details={"route": route_tpl, "http_status": 503, "error_type": err_name},
+                )
+            except Exception:
+                pass
             return JSONResponse(
                 status_code=503,
                 content={
@@ -205,9 +310,20 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             )
         logger.error(
             "Unhandled API exception (%s)",
-            type(exc).__name__,
-            extra={"event": "unhandled_api_error", "error_type": type(exc).__name__},
+            err_name,
+            extra={"request_id": req_id, "event": "unhandled_api_error", "error_type": err_name},
         )
+        try:
+            _container(request).event_logger.record(
+                event_category="api",
+                event_type="api_unhandled_error",
+                severity="ERROR",
+                request_id=req_id,
+                message=f"Unhandled API error ({err_name}) on {route_tpl}.",
+                details={"route": route_tpl, "http_status": 500, "error_type": err_name},
+            )
+        except Exception:
+            pass
         return JSONResponse(
             status_code=500,
             content={
@@ -325,6 +441,15 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 backend="prometheus",
                 details=c.metrics_pusher.health_summary()[1],
             ),
+            "event_logger": ComponentHealth(
+                status=(
+                    "disabled"
+                    if not c.settings.db_event_logging_enabled
+                    else ("ok" if c.event_logger.health_summary()[0] else "degraded")
+                ),
+                backend=c.db.backend,
+                details=c.event_logger.health_summary()[1],
+            ),
         }
         overall = "ok" if (db_ok and vs_ok and cache_ok and llm_ok) else "degraded"
         return HealthResponse(
@@ -370,12 +495,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                     authorized_by_scrape_token = False
 
         if not authorized_by_scrape_token:
-            sess = _require_reviewer_session(request)
-            if sess.role != "admin":
-                raise HTTPException(
-                    status_code=403,
-                    detail="Access denied: administrator authorization is required for /metrics.",
-                )
+            _require_admin_session(request)
 
         body_bytes, content_type = render_prometheus_text()
         return Response(content=body_bytes, media_type=content_type)
@@ -414,15 +534,31 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 except ConversationAccessError as exc:
                     loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
                 except Exception as exc:
+                    is_db_err = _is_database_exception(exc)
                     msg = (
                         "The database service is temporarily unavailable. Please try again shortly."
-                        if _is_database_exception(exc)
+                        if is_db_err
                         else "Unable to complete request safely. Check server logs for details."
                     )
+                    err_name = type(exc).__name__
                     logger.error(
                         "Streaming chat failed (%s)",
-                        type(exc).__name__,
-                        extra={"event": "stream_error", "error_type": type(exc).__name__},
+                        err_name,
+                        extra={"event": "stream_error", "error_type": err_name},
+                    )
+                    c.event_logger.record(
+                        event_category="api",
+                        event_type="api_database_error" if is_db_err else "api_unhandled_error",
+                        severity="ERROR",
+                        request_id=_request_id(request),
+                        tenant_id=t_id,
+                        user_id=u_id,
+                        message=f"Streaming chat error ({err_name}) on /api/v1/chat/stream.",
+                        details={
+                            "route": "/api/v1/chat/stream",
+                            "http_status": 503 if is_db_err else 500,
+                            "error_type": err_name,
+                        },
                     )
                     loop.call_soon_threadsafe(
                         queue.put_nowait,
@@ -724,5 +860,44 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         if not updated:
             raise HTTPException(status_code=404, detail="Review item not found for this organization.")
         return updated
+
+    # ------------------------------------------------------------------
+    # Protected Administrator Event Log Endpoints (role == "admin" only)
+    # ------------------------------------------------------------------
+    @app.get("/api/v1/admin/logs", tags=["admin"])
+    async def list_application_event_logs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+        event_category: str | None = Query(default=None),
+        event_type: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+    ) -> dict:
+        """Query sanitized `application_logs` entries (restricted strictly to `admin` role)."""
+        c = _container(request)
+        _require_admin_session(request)
+        c.event_logger.flush(timeout=0.5)
+        items = await asyncio.to_thread(
+            c.event_logger.list_events,
+            limit=limit,
+            event_category=event_category,
+            event_type=event_type,
+            severity=severity,
+        )
+        return {
+            "count": len(items),
+            "retention_days": c.event_logger.retention_days,
+            "logs": items,
+        }
+
+    @app.post("/api/v1/admin/logs/cleanup", tags=["admin"])
+    async def cleanup_expired_application_logs(request: Request) -> dict:
+        """Delete expired rows strictly from `application_logs` (`admin` role only)."""
+        c = _container(request)
+        _require_admin_session(request)
+        removed = await asyncio.to_thread(c.event_logger.cleanup_expired)
+        return {
+            "expired_logs_removed": removed,
+            "retention_days": c.event_logger.retention_days,
+        }
 
     return app

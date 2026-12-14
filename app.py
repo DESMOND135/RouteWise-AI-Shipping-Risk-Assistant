@@ -1093,14 +1093,17 @@ def main() -> None:
         decided_reviews = [r for r in reviews if r.get("status") != "PENDING_REVIEW"]
         pending_label = f"Human Review Queue ({len(pending_reviews)} Pending)"
 
-        tab_hitl, tab_chat, tab_shipments, tab_eval = st.tabs(
-            [
-                pending_label,
-                "Chat Assistant",
-                "Shipment Records (Fictional)",
-                "Evaluation Results",
-            ]
-        )
+        tab_names = [
+            pending_label,
+            "Chat Assistant",
+            "Shipment Records (Fictional)",
+            "Evaluation Results",
+        ]
+        if user_role == "admin":
+            tab_names.append("Application Event Logs")
+        rendered_tabs = st.tabs(tab_names)
+        tab_hitl, tab_chat, tab_shipments, tab_eval = rendered_tabs[:4]
+        tab_logs = rendered_tabs[4] if user_role == "admin" else None
 
         with tab_chat:
             st.caption(
@@ -1230,6 +1233,43 @@ def main() -> None:
 
         with tab_eval:
             _render_evaluation_results_tab()
+
+        if tab_logs is not None:
+            with tab_logs:
+                st.subheader("Sanitized Application Event Logs (Neon PostgreSQL)")
+                st.caption(
+                    "Selected operational and security events stored in `application_logs` "
+                    "(authentication, API errors, tool timeouts/failures, guardrail blocks, and "
+                    "human-review decisions). Passwords, API keys, JWTs, database URLs, and "
+                    "private conversation content are never stored."
+                )
+                col_c, col_s, col_r = st.columns([2, 2, 1])
+                cat_choice = col_c.selectbox(
+                    "Category",
+                    ["All", "auth", "api", "tool", "guardrail", "hitl"],
+                    key="admin_log_cat",
+                )
+                sev_choice = col_s.selectbox(
+                    "Severity",
+                    ["All", "INFO", "WARNING", "ERROR"],
+                    key="admin_log_sev",
+                )
+                if col_r.button("Refresh Logs", use_container_width=True):
+                    st.rerun()
+                params: list[str] = ["limit=50"]
+                if cat_choice != "All":
+                    params.append(f"event_category={cat_choice}")
+                if sev_choice != "All":
+                    params.append(f"severity={sev_choice}")
+                log_resp = _get_json(f"/api/v1/admin/logs?{'&'.join(params)}", token=session_token)
+                if log_resp and log_resp.get("logs"):
+                    st.caption(
+                        f"Showing {log_resp['count']} event(s) | "
+                        f"Configured retention: `{log_resp.get('retention_days', 30)}` days"
+                    )
+                    st.dataframe(log_resp["logs"], use_container_width=True)
+                else:
+                    st.info("No matching application event logs found.")
 
 
 if __name__ == "__main__":

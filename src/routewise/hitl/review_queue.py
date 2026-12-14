@@ -19,13 +19,16 @@ import json
 import secrets
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from routewise.config import Settings
 from routewise.hitl.notifier import ReviewEmailNotifier
 from routewise.observability.metrics import record_hitl_event
 from routewise.schemas import HitlReviewItem, HitlReviewStatusPublic, HitlReviewSummary
 from routewise.storage.database import DatabaseManager
+
+if TYPE_CHECKING:
+    from routewise.observability.event_logger import ApplicationEventLogger
 
 
 class ReviewAuthorizationError(PermissionError):
@@ -59,9 +62,15 @@ def _parse_list(value: Any) -> list[str]:
 class HitlReviewQueue:
     """Evaluates escalation rules, sends reviewer alerts, and enforces token-protected decisions."""
 
-    def __init__(self, db: DatabaseManager, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        settings: Settings,
+        event_logger: ApplicationEventLogger | None = None,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self.event_logger = event_logger
         self.notifier = ReviewEmailNotifier(settings)
 
     def assess_risk_reasons(
@@ -130,6 +139,7 @@ class HitlReviewQueue:
         question: str,
         draft_answer: str,
         reasons: list[str],
+        request_id: str | None = None,
     ) -> HitlReviewSummary:
         if not reasons:
             return HitlReviewSummary(requires_review=False, status="NOT_REQUIRED")
@@ -176,6 +186,27 @@ class HitlReviewQueue:
             )
             conn.commit()
         record_hitl_event("created")
+        if self.event_logger is not None:
+            sev = "WARNING" if delivery.status == "FAILED" else "INFO"
+            self.event_logger.record(
+                event_category="hitl",
+                event_type="hitl_review_created",
+                severity=sev,
+                request_id=request_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                message=(
+                    f"Created pending human review {review_id} "
+                    f"(reasons={len(reasons)}, email_status={delivery.status})."
+                ),
+                details={
+                    "review_id": review_id,
+                    "conversation_id": conversation_id,
+                    "reason_count": len(reasons),
+                    "email_status": delivery.status,
+                },
+                emit_to_stdout=True,
+            )
 
         return HitlReviewSummary(
             requires_review=True,
@@ -282,6 +313,16 @@ class HitlReviewQueue:
         stored_hash = row.get("approval_token_hash") or ""
         provided_hash = _hash_token((approval_token or "").strip())
         if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="hitl",
+                    event_type="hitl_unauthorized_token",
+                    severity="WARNING",
+                    tenant_id=tenant_id,
+                    message=f"Rejected invalid approval token while inspecting review {review_id}.",
+                    details={"review_id": review_id, "action": "inspect"},
+                    emit_to_stdout=True,
+                )
             raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
         return self._row_to_item(row)
 
@@ -315,6 +356,17 @@ class HitlReviewQueue:
                 stored_hash = row.get("approval_token_hash") or ""
                 provided_hash = _hash_token((approval_token or "").strip())
                 if not stored_hash or not hmac.compare_digest(provided_hash, stored_hash):
+                    if self.event_logger is not None:
+                        self.event_logger.record(
+                            event_category="hitl",
+                            event_type="hitl_unauthorized_token",
+                            severity="WARNING",
+                            tenant_id=tenant_id,
+                            user_id=decided_by or None,
+                            message=f"Rejected invalid approval token on decision for review {review_id}.",
+                            details={"review_id": review_id, "action": "decision"},
+                            emit_to_stdout=True,
+                        )
                     raise ReviewAuthorizationError("Invalid or missing reviewer approval token.")
 
             if row["status"] != "PENDING_REVIEW":
@@ -333,6 +385,21 @@ class HitlReviewQueue:
             )
             conn.commit()
             record_hitl_event("approved" if decision == "APPROVED" else "rejected")
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="hitl",
+                    event_type="hitl_review_decided",
+                    severity="INFO",
+                    tenant_id=tenant_id,
+                    user_id=decided_by or None,
+                    message=f"Review {review_id} marked {decision} by '{decided_by or 'reviewer'}'.",
+                    details={
+                        "review_id": review_id,
+                        "decision": decision,
+                        "requesting_user_id": row.get("user_id"),
+                    },
+                    emit_to_stdout=True,
+                )
             updated_row = self.db.execute_fetchone(
                 conn,
                 "SELECT * FROM hitl_review_queue WHERE review_id = %s AND tenant_id = %s",

@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     log_file_path: str = "logs/routewise.log"
     log_file_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     log_file_backup_count: int = Field(default=3, ge=1, le=20)
+    # Selected operational/audit event logging to PostgreSQL/SQLite (`application_logs` table)
+    db_event_logging_enabled: bool = True
+    db_event_log_retention_days: int = Field(default=30, ge=1, le=3650)
+    db_event_log_connect_timeout_seconds: int = Field(default=2, ge=1, le=10)
+    db_event_log_queue_maxsize: int = Field(default=500, ge=10, le=10000)
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"

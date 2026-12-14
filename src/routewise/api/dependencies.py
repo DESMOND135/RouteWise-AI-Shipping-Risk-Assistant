@@ -10,6 +10,7 @@ from routewise.cache.semantic_cache import SemanticCache
 from routewise.config import Settings, get_settings
 from routewise.hitl.review_queue import HitlReviewQueue
 from routewise.llm.gateway import LLMGateway
+from routewise.observability.event_logger import ApplicationEventLogger
 from routewise.observability.logging_config import configure_logging, get_logger
 from routewise.observability.metrics import GrafanaCloudMetricsPusher
 from routewise.observability.tracing import configure_langsmith
@@ -47,6 +48,7 @@ class AppContainer:
     orchestrator: RouteWiseOrchestrator
     langsmith_enabled: bool
     metrics_pusher: GrafanaCloudMetricsPusher
+    event_logger: ApplicationEventLogger
 
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
@@ -62,6 +64,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
 
     db = DatabaseManager(cfg)
     db.init_schema()
+    event_logger = ApplicationEventLogger(db=db, settings=cfg)
     shipment_repo = ShipmentRepository(db)
     conversation_repo = ConversationRepository(db)
 
@@ -109,8 +112,8 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
                 ingest_compliance_documents(cfg.compliance_docs_dir, embedder, doc_store, cfg)
 
     retriever = ComplianceRetriever(embedder=embedder, store=doc_store, settings=cfg)
-    hitl_queue = HitlReviewQueue(db=db, settings=cfg)
-    auth_service = LocalAuthService(db=db, settings=cfg)
+    hitl_queue = HitlReviewQueue(db=db, settings=cfg, event_logger=event_logger)
+    auth_service = LocalAuthService(db=db, settings=cfg, event_logger=event_logger)
     auth_service.ensure_local_dev_users()
     llm_gateway = LLMGateway(settings=cfg)
 
@@ -124,6 +127,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         semantic_cache=semantic_cache,
         hitl_queue=hitl_queue,
         llm_gateway=llm_gateway,
+        event_logger=event_logger,
     )
 
     metrics_pusher = GrafanaCloudMetricsPusher(cfg)
@@ -143,4 +147,5 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         orchestrator=orchestrator,
         langsmith_enabled=langsmith_enabled,
         metrics_pusher=metrics_pusher,
+        event_logger=event_logger,
     )

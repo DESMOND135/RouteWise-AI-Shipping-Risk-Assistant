@@ -50,6 +50,14 @@ In the deployed backend (`APP_ENV=production`), local file logging defaults to `
 
 1. Sign in to the **Render Dashboard**.
 2. Open the **`routewise-ai-backend`** web service.
-3. Select **Logs** in the left navigation bar to inspect live and recent operational logs (Render Free retains a short rolling log window).
+3. Select **Logs** in the left navigation bar to inspect live and recent operational logs (Render Free retains a short rolling log window, including when Neon PostgreSQL is temporarily unavailable).
 
-**Note:** Operational logs are **not** stored in Neon PostgreSQL. Neon stores persistent application data (fictional shipments, `semantic_cache`, conversations, summaries, agent state, hashed user records, revoked JWT IDs, and Human-in-the-Loop reviews).
+---
+
+## 4. Selected Event Logs in Neon PostgreSQL (`application_logs`)
+
+In addition to `stdout` operational logs, [`src/routewise/observability/event_logger.py`](../src/routewise/observability/event_logger.py) asynchronously persists selected operational and security events (authentication successes/failures/revocations, unauthorized access attempts, API errors, tool timeouts/failures, guardrail blocks, and Human-in-the-Loop review events) into the dedicated `application_logs` table in Neon PostgreSQL (default 30-day retention, `DB_EVENT_LOG_RETENTION_DAYS=30`):
+
+- **Zero secrets or private chat content:** Passwords, API keys, JWTs, database URLs, and raw user/assistant conversation messages are stripped before queuing.
+- **Non-blocking:** Events are queued via `put_nowait()` and written by a background worker (`connect_timeout=2s`), so a Neon outage neither crashes the application nor delays user requests.
+- **How to view:** Open **Neon Console -> Tables -> `application_logs`**, run `SELECT * FROM application_logs ORDER BY event_time DESC LIMIT 50;` in **Neon SQL Editor**, or sign in as `admin` and open the **Application Event Logs** tab (backed by `GET /api/v1/admin/logs`).

@@ -36,12 +36,16 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jwt
 
 from routewise.config import Settings
 from routewise.observability.logging_config import get_logger
 from routewise.storage.database import DatabaseManager
+
+if TYPE_CHECKING:
+    from routewise.observability.event_logger import ApplicationEventLogger
 
 logger = get_logger("routewise.auth.local_auth")
 
@@ -123,9 +127,15 @@ def _generate_dev_password(username: str) -> str:
 class LocalAuthService:
     """JWT authentication service managing PBKDF2-hashed users, HS256 JWTs, and revocation."""
 
-    def __init__(self, db: DatabaseManager, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        settings: Settings,
+        event_logger: ApplicationEventLogger | None = None,
+    ) -> None:
         self.db = db
         self.settings = settings
+        self.event_logger = event_logger
         self.credentials_json_path: Path = settings.resolved_local_creds_json_path()
         self.credentials_txt_path: Path = settings.resolved_local_creds_txt_path()
         self.jwt_secret_path: Path = settings.resolved_local_jwt_secret_path()
@@ -428,6 +438,14 @@ class LocalAuthService:
                 cleaned_user[:32],
                 extra={"event": "jwt_login_failed"},
             )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="auth",
+                    event_type="auth_login_failed",
+                    severity="WARNING",
+                    message=f"Login rejected for unknown username '{cleaned_user[:32]}'.",
+                    details={"reason": "unknown_username", "attempted_username": cleaned_user[:32]},
+                )
             raise InvalidCredentialsError("Invalid username or password.")
 
         computed = _hash_password(password, row["password_salt"])
@@ -437,6 +455,16 @@ class LocalAuthService:
                 cleaned_user[:32],
                 extra={"user_id": row["username"], "event": "jwt_login_failed"},
             )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="auth",
+                    event_type="auth_login_failed",
+                    severity="WARNING",
+                    tenant_id=row["tenant_id"],
+                    user_id=row["username"],
+                    message=f"Login rejected (invalid password) for user '{row['username']}'.",
+                    details={"reason": "invalid_password"},
+                )
             raise InvalidCredentialsError("Invalid username or password.")
 
         token, sess = self._issue_jwt(
@@ -452,6 +480,16 @@ class LocalAuthService:
             sess.role,
             extra={"user_id": sess.username, "tenant_id": sess.tenant_id, "event": "jwt_login"},
         )
+        if self.event_logger is not None:
+            self.event_logger.record(
+                event_category="auth",
+                event_type="auth_login_success",
+                severity="INFO",
+                tenant_id=sess.tenant_id,
+                user_id=sess.username,
+                message=f"Authenticated user '{sess.username}' (role={sess.role}).",
+                details={"role": sess.role},
+            )
         return token, sess
 
     def _is_jti_revoked(self, jti: str) -> bool:
@@ -535,4 +573,14 @@ class LocalAuthService:
                 (jti, username, exp_iso, now_iso),
             )
             conn.commit()
+        if self.event_logger is not None:
+            self.event_logger.record(
+                event_category="auth",
+                event_type="auth_logout",
+                severity="INFO",
+                tenant_id=str(claims.get("tenant_id") or "") or None,
+                user_id=username if username != "unknown" else None,
+                message=f"Revoked JWT session on logout for user '{username}'.",
+                emit_to_stdout=True,
+            )
         return True
