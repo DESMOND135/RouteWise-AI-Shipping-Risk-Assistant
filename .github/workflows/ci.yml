@@ -18,7 +18,7 @@ jobs:
       APP_ENV: local
       STORAGE_BACKEND: sqlite
       VECTOR_STORE_BACKEND: local
-      CACHE_BACKEND: memory
+      CACHE_BACKEND: database
       LLM_PROVIDER: demo
       WEATHER_PROVIDER: mock
       WEB_SEARCH_PROVIDER: mock

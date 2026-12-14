@@ -23,7 +23,9 @@ from routewise.storage.database import DatabaseManager
 from routewise.storage.shipment_repo import ShipmentRepository
 
 
-def test_default_semantic_cache_uses_database_and_90_day_ttl():
+def test_default_semantic_cache_uses_database_and_90_day_ttl(monkeypatch):
+    monkeypatch.delenv("CACHE_BACKEND", raising=False)
+    monkeypatch.delenv("SEMANTIC_CACHE_TTL_SECONDS", raising=False)
     cfg = Settings(_env_file=None)
     assert cfg.cache_backend == "database"
     assert cfg.semantic_cache_ttl_seconds == 90 * 86400  # 7,776,000 seconds (90 days)
