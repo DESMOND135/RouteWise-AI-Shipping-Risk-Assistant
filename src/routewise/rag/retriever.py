@@ -73,7 +73,7 @@ class ComplianceRetriever:
             except Exception as exc:
                 logger.warning(
                     "Cross-encoder reranking enabled but unavailable (%s); using lightweight baseline.",
-                    exc,
+                    type(exc).__name__,
                 )
 
     def _rerank(self, query: str, hits: list[SearchHit]) -> tuple[list[SearchHit], str]:
@@ -81,15 +81,21 @@ class ComplianceRetriever:
             return hits, "none"
 
         if self._cross_encoder is not None:
-            pairs = [(query, h.chunk.text) for h in hits]
-            raw_scores = self._cross_encoder.predict(pairs)
-            for h, score in zip(hits, raw_scores):
-                # Sigmoid normalization into [0, 1]
-                import math
+            try:
+                pairs = [(query, h.chunk.text) for h in hits]
+                raw_scores = self._cross_encoder.predict(pairs)
+                for h, score in zip(hits, raw_scores):
+                    import math
 
-                h.rerank_score = 1.0 / (1.0 + math.exp(-float(score)))
-            hits.sort(key=lambda x: x.rerank_score, reverse=True)
-            return hits, f"cross_encoder:{self.settings.rag_cross_encoder_model}"
+                    h.rerank_score = 1.0 / (1.0 + math.exp(-float(score)))
+                hits.sort(key=lambda x: x.rerank_score, reverse=True)
+                return hits, f"cross_encoder:{self.settings.rag_cross_encoder_model}"
+            except Exception as exc:
+                logger.warning(
+                    "Cross-encoder prediction failed (%s); falling back to lexical reranker.",
+                    type(exc).__name__,
+                    extra={"event": "reranker_fallback", "error_type": type(exc).__name__},
+                )
 
         # Lightweight deterministic baseline reranker:
         # Blends hybrid score with non-stopword query term coverage + exact code matches.
@@ -111,13 +117,29 @@ class ComplianceRetriever:
 
     def retrieve(self, query: str, top_k: int | None = None) -> RetrievalResult:
         k = top_k or self.settings.rag_top_k
-        q_vec = self.embedder.embed_query(query)
-        candidates = self.store.hybrid_search(
-            query_text=query,
-            query_vector=q_vec,
-            top_k=max(k * 2, 6),
-            alpha=self.settings.rag_hybrid_alpha,
-        )
+        try:
+            q_vec = self.embedder.embed_query(query)
+            candidates = self.store.hybrid_search(
+                query_text=query,
+                query_vector=q_vec,
+                top_k=max(k * 2, 6),
+                alpha=self.settings.rag_hybrid_alpha,
+            )
+        except Exception as exc:
+            logger.error(
+                "Vector store retrieval failed (%s); returning empty result for human review.",
+                type(exc).__name__,
+                extra={"event": "rag_retrieval_failed", "error_type": type(exc).__name__},
+            )
+            return RetrievalResult(
+                query=query,
+                hits=[],
+                citations=[],
+                has_sufficient_evidence=False,
+                top_score=0.0,
+                reranker_used="error_fallback",
+                context_text="",
+            )
         reranked, reranker_name = self._rerank(query, candidates)
         selected = reranked[:k]
 

@@ -1,12 +1,32 @@
-"""Tests for semantic cache: threshold, TTL, tenant/user isolation, follow-up bypass, and invalidation."""
+"""Tests for semantic cache: database persistence, 90-day TTL & cleanup, DB triggers, doc changes, and isolation."""
 
 from __future__ import annotations
 
+import json
+import shutil
 import time
+from pathlib import Path
 
-from routewise.cache.semantic_cache import SemanticCache, is_context_dependent_followup
-from routewise.config import Settings
+from routewise.api.dependencies import build_container
+from routewise.cache.semantic_cache import (
+    ALL_SHIPMENTS_TAG,
+    SemanticCache,
+    is_context_dependent_followup,
+)
+from routewise.config import PROJECT_ROOT, Settings
 from routewise.rag.embeddings import HashingEmbedder
+from routewise.rag.ingestion import ingest_compliance_documents
+from routewise.rag.vector_store import LocalHybridVectorStore
+from routewise.schemas import ChatRequest
+from routewise.storage.conversation_repo import ConversationRepository
+from routewise.storage.database import DatabaseManager
+from routewise.storage.shipment_repo import ShipmentRepository
+
+
+def test_default_semantic_cache_uses_database_and_90_day_ttl():
+    cfg = Settings(_env_file=None)
+    assert cfg.cache_backend == "database"
+    assert cfg.semantic_cache_ttl_seconds == 90 * 86400  # 7,776,000 seconds (90 days)
 
 
 def test_semantic_cache_tenant_and_user_isolation():
@@ -76,3 +96,275 @@ def test_shipment_id_cache_invalidation():
     removed = cache.invalidate_by_shipment("tenant-acme", "SHP-2026-1001")
     assert removed == 1
     assert cache.lookup("tenant-acme", "alice-ops", q).hit is False
+
+
+def test_database_cache_creation_reuse_persistence_after_restart_and_user_isolation(tmp_path: Path):
+    db_file = tmp_path / "persistent_cache.db"
+    cfg = Settings(
+        _env_file=None,
+        storage_backend="sqlite",
+        sqlite_db_path=str(db_file),
+        cache_backend="database",
+        semantic_cache_threshold=0.90,
+        semantic_cache_ttl_seconds=90 * 86400,
+    )
+    db1 = DatabaseManager(cfg)
+    db1.init_schema()
+    cache1 = SemanticCache(embedder=HashingEmbedder(), settings=cfg, db=db1)
+
+    question = "What is the cold-chain temperature status of shipment SHP-2026-1004?"
+    key = cache1.store(
+        tenant_id="tenant-acme",
+        user_id="user1",
+        question=question,
+        payload={"answer": "SHP-2026-1004 butter reefer is NOMINAL at -18.2C."},
+        shipment_ids=["SHP-2026-1004"],
+        document_ids=["dairy_cold_chain_reefer_sop.pdf"],
+    )
+    assert key is not None
+
+    # Verify stored table columns directly
+    with db1.write_connection() as conn:
+        row = db1.execute_fetchone(
+            conn,
+            "SELECT * FROM semantic_cache WHERE cache_key = %s",
+            (key,),
+        )
+    assert row is not None
+    assert row["tenant_id"] == "tenant-acme"
+    assert row["user_id"] == "user1"
+    assert row["question"] == question
+    assert "NOMINAL" in row["answer"]
+    assert row["embedding_dim"] == 384
+    assert len(json.loads(row["embedding_json"])) == 384
+    assert json.loads(row["shipment_ids"]) == ["SHP-2026-1004"]
+    assert json.loads(row["document_ids"]) == ["dairy_cold_chain_reefer_sop.pdf"]
+    assert row["created_at"] < row["expires_at"]
+
+    # Simulate service restart: brand-new DatabaseManager and SemanticCache instance on same DB
+    db2 = DatabaseManager(cfg)
+    db2.init_schema()
+    cache2 = SemanticCache(embedder=HashingEmbedder(), settings=cfg, db=db2)
+
+    hit_u1 = cache2.lookup("tenant-acme", "user1", question)
+    assert hit_u1.hit is True
+    assert hit_u1.status == "HIT"
+    assert "NOMINAL" in hit_u1.payload["answer"]
+
+    # Strict user & tenant isolation across restart
+    assert cache2.lookup("tenant-acme", "user2", question).hit is False
+    assert cache2.lookup("tenant-globex", "user1", question).hit is False
+
+
+def test_database_cache_expiry_and_cleanup_preserves_shipments_and_conversations(tmp_path: Path):
+    cfg = Settings(
+        _env_file=None,
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "ttl_cleanup.db"),
+        cache_backend="database",
+        semantic_cache_threshold=0.90,
+        semantic_cache_ttl_seconds=90 * 86400,
+    )
+    db = DatabaseManager(cfg)
+    db.init_schema()
+    shp_repo = ShipmentRepository(db)
+    shp_repo.seed_from_json(cfg.sample_shipments_path)
+    conv_repo = ConversationRepository(db)
+    conv_id = conv_repo.ensure_conversation("tenant-acme", "user1", None, "Saved conversation")
+    conv_repo.append_message(conv_id, "tenant-acme", "user1", "user", "Saved message")
+
+    cache = SemanticCache(embedder=HashingEmbedder(), settings=cfg, db=db)
+
+    # Store one long-lived (90-day) entry and one short-lived (0.05s) entry
+    q_active = "Active 90-day cached question for SHP-2026-1004"
+    cache.store("tenant-acme", "user1", q_active, {"answer": "Still valid"})
+
+    cache.ttl = 0.05
+    q_expiring = "Short-lived cached question for Rotterdam weather"
+    cache.store("tenant-acme", "user1", q_expiring, {"answer": "Soon expired"})
+    time.sleep(0.09)
+
+    # Expired entry must NEVER be returned even before explicit cleanup runs
+    cache._last_cleanup_monotonic = time.monotonic()  # defer auto-cleanup during lookup
+    expired_lookup = cache.lookup("tenant-acme", "user1", q_expiring)
+    assert expired_lookup.hit is False
+    assert expired_lookup.status == "MISS"
+
+    # Explicit cleanup deletes ONLY the expired cache row; preserves active cache, shipments & conversations
+    removed = cache.cleanup_expired()
+    assert removed == 1
+    assert cache.lookup("tenant-acme", "user1", q_active).hit is True
+    assert len(shp_repo.list_for_tenant("tenant-acme")) > 0
+    detail = conv_repo.get_conversation_detail("tenant-acme", "user1", conv_id)
+    assert detail is not None and len(detail["messages"]) == 1
+
+
+def test_database_trigger_auto_invalidates_on_app_and_direct_sql_shipment_updates(tmp_path: Path):
+    cfg = Settings(
+        _env_file=None,
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "trigger_inv.db"),
+        cache_backend="database",
+        semantic_cache_threshold=0.90,
+        semantic_cache_ttl_seconds=90 * 86400,
+    )
+    db = DatabaseManager(cfg)
+    db.init_schema()
+    shp_repo = ShipmentRepository(db)
+    shp_repo.seed_from_json(cfg.sample_shipments_path)
+    cache = SemanticCache(embedder=HashingEmbedder(), settings=cfg, db=db)
+
+    q_1001 = "Check cold-chain status of SHP-2026-1001"
+    q_1004 = "Check cold-chain status of SHP-2026-1004"
+    q_list = "List all delayed dairy shipments"
+
+    cache.store("tenant-acme", "user1", q_1001, {"answer": "1001 cached"}, shipment_ids=["SHP-2026-1001"])
+    cache.store("tenant-acme", "user1", q_1004, {"answer": "1004 cached"}, shipment_ids=["SHP-2026-1004"])
+    cache.store(
+        "tenant-acme",
+        "user1",
+        q_list,
+        {"answer": "Tenant shipment list cached"},
+        shipment_ids=["SHP-2026-1002", ALL_SHIPMENTS_TAG],
+    )
+
+    # 1. Re-seeding identical JSON (no changed business columns) preserves cached entries
+    shp_repo.seed_from_json(cfg.sample_shipments_path)
+    assert cache.lookup("tenant-acme", "user1", q_1001).hit is True
+    assert cache.lookup("tenant-acme", "user1", q_1004).hit is True
+    assert cache.lookup("tenant-acme", "user1", q_list).hit is True
+
+    # 2. Supported application update path on SHP-2026-1001 invalidates 1001 + list, preserves 1004
+    updated = shp_repo.update_shipment_fields(
+        "tenant-acme",
+        "SHP-2026-1001",
+        status="CLEARED",
+        customs_status="CLEARED",
+    )
+    assert updated is True
+    assert cache.lookup("tenant-acme", "user1", q_1001).hit is False
+    assert cache.lookup("tenant-acme", "user1", q_list).hit is False
+    assert cache.lookup("tenant-acme", "user1", q_1004).hit is True
+
+    # 3. Direct SQL UPDATE on shipments (simulating direct edit in Neon SQL Editor) fires DB trigger
+    with db.write_connection() as conn:
+        db.execute_write(
+            conn,
+            "UPDATE shipments SET current_temp_c = -12.4, cold_chain_status = 'TEMP_EXCURSION_MINOR' "
+            "WHERE shipment_id = %s",
+            ("SHP-2026-1004",),
+        )
+        conn.commit()
+    assert cache.lookup("tenant-acme", "user1", q_1004).hit is False
+
+
+def test_compliance_document_change_auto_invalidates_affected_cached_answers(tmp_path: Path):
+    docs_dir = tmp_path / "compliance_docs"
+    docs_dir.mkdir()
+    for src_pdf in sorted((PROJECT_ROOT / "data" / "compliance_docs").glob("*.pdf"))[:2]:
+        shutil.copy2(src_pdf, docs_dir / src_pdf.name)
+    doc_names = sorted(p.name for p in docs_dir.glob("*.pdf"))
+    doc_a, doc_b = doc_names[0], doc_names[1]
+
+    cfg = Settings(
+        _env_file=None,
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "doc_inv.db"),
+        local_vector_index_path=str(tmp_path / "vec.json"),
+        cache_backend="database",
+        semantic_cache_threshold=0.90,
+        semantic_cache_ttl_seconds=90 * 86400,
+    )
+    db = DatabaseManager(cfg)
+    db.init_schema()
+    embedder = HashingEmbedder()
+    store = LocalHybridVectorStore(index_path=tmp_path / "vec.json")
+    cache = SemanticCache(embedder=embedder, settings=cfg, db=db)
+
+    # Initial baseline ingestion
+    s0 = ingest_compliance_documents(docs_dir, embedder, store, cfg, db=db, semantic_cache=cache)
+    assert s0.documents_processed == 2
+    assert s0.invalidated_cache_entries == 0
+
+    q_doc_a = "What does compliance document A require for reefer pre-trip inspection?"
+    q_doc_b = "What does compliance document B require for sanitary customs clearance?"
+    q_shp_only = "Where is shipment SHP-2026-1004 right now?"
+
+    cache.store("tenant-acme", "user1", q_doc_a, {"answer": "Answer citing doc A"}, document_ids=[doc_a])
+    cache.store("tenant-acme", "user1", q_doc_b, {"answer": "Answer citing doc B"}, document_ids=[doc_b])
+    cache.store(
+        "tenant-acme",
+        "user1",
+        q_shp_only,
+        {"answer": "Shipment-only answer"},
+        shipment_ids=["SHP-2026-1004"],
+    )
+
+    # Re-ingesting unchanged PDFs does NOT invalidate anything
+    s_same = ingest_compliance_documents(docs_dir, embedder, store, cfg, db=db, semantic_cache=cache)
+    assert s_same.changed_documents == []
+    assert cache.lookup("tenant-acme", "user1", q_doc_a).hit is True
+    assert cache.lookup("tenant-acme", "user1", q_doc_b).hit is True
+    assert cache.lookup("tenant-acme", "user1", q_shp_only).hit is True
+
+    # Modify doc_a bytes (append harmless PDF comment) -> invalidates doc_a entry ONLY
+    target_pdf = docs_dir / doc_a
+    target_pdf.write_bytes(target_pdf.read_bytes() + b"\n% updated fictional policy revision 2\n")
+
+    s_mod = ingest_compliance_documents(docs_dir, embedder, store, cfg, db=db, semantic_cache=cache)
+    assert doc_a in s_mod.changed_documents
+    assert s_mod.invalidated_cache_entries == 1
+    assert cache.lookup("tenant-acme", "user1", q_doc_a).hit is False
+    assert cache.lookup("tenant-acme", "user1", q_doc_b).hit is True
+    assert cache.lookup("tenant-acme", "user1", q_shp_only).hit is True
+
+
+def test_orchestrator_with_database_cache_enforces_output_guardrails_and_followup_bypass(
+    test_settings: Settings, tmp_path: Path
+):
+    cfg = test_settings.model_copy(
+        update={
+            "log_to_file": False,
+            "storage_backend": "sqlite",
+            "sqlite_db_path": str(tmp_path / "orch_db_cache.db"),
+            "local_vector_index_path": str(tmp_path / "orch_vec.json"),
+            "cache_backend": "database",
+            "llm_provider": "demo",
+            "local_auth_required": False,
+        }
+    )
+    container = build_container(settings=cfg, auto_bootstrap=True)
+
+    # 1. End-to-end cache creation + reuse + context-dependent follow-up bypass
+    q1 = "What is the status of shipment SHP-2026-1004?"
+    r1 = container.orchestrator.run(ChatRequest(message=q1, tenant_id="tenant-acme", user_id="user1"))
+    assert r1.cache_status == "MISS"
+
+    r2 = container.orchestrator.run(ChatRequest(message=q1, tenant_id="tenant-acme", user_id="user1"))
+    assert r2.cache_status == "HIT"
+
+    r_follow = container.orchestrator.run(
+        ChatRequest(
+            message="What about its weather?",
+            tenant_id="tenant-acme",
+            user_id="user1",
+            conversation_id=r1.conversation_id,
+        )
+    )
+    assert r_follow.cache_status == "BYPASS_CONTEXTUAL"
+
+    # 2. Output guardrails still scrub PII/secrets on database cache HITs
+    q_pii = "Check custom note for Rotterdam reefer terminal"
+    container.semantic_cache.store(
+        tenant_id="tenant-acme",
+        user_id="user1",
+        question=q_pii,
+        payload={"answer": "Contact ops@example.com with token gsk_secretleakedtoken123456"},
+    )
+    r_scrub = container.orchestrator.run(
+        ChatRequest(message=q_pii, tenant_id="tenant-acme", user_id="user1")
+    )
+    assert r_scrub.cache_status == "HIT"
+    assert "ops@example.com" not in r_scrub.answer
+    assert "gsk_secretleakedtoken123456" not in r_scrub.answer
+    assert r_scrub.guardrails.pii_redacted is True

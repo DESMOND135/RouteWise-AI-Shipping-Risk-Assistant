@@ -423,10 +423,20 @@ class LocalAuthService:
                 (cleaned_user,),
             )
         if not row:
+            logger.warning(
+                "Login rejected: unknown username=%s",
+                cleaned_user[:32],
+                extra={"event": "jwt_login_failed"},
+            )
             raise InvalidCredentialsError("Invalid username or password.")
 
         computed = _hash_password(password, row["password_salt"])
         if not hmac.compare_digest(computed, row["password_hash"]):
+            logger.warning(
+                "Login rejected: invalid password for username=%s",
+                cleaned_user[:32],
+                extra={"user_id": row["username"], "event": "jwt_login_failed"},
+            )
             raise InvalidCredentialsError("Invalid username or password.")
 
         token, sess = self._issue_jwt(

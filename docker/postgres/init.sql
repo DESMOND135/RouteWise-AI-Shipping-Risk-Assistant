@@ -125,6 +125,103 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
     revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 5c. Persistent Semantic Cache (90-day TTL, pgvector cosine similarity, trigger invalidation)
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS semantic_cache (
+    cache_key TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL DEFAULT '',
+    payload_json JSONB NOT NULL,
+    embedding_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    embedding vector(384),
+    shipment_ids TEXT[] NOT NULL DEFAULT '{}',
+    document_ids TEXT[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_lookup
+    ON semantic_cache (tenant_id, user_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_expires
+    ON semantic_cache (expires_at);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_shipment_ids
+    ON semantic_cache USING gin (shipment_ids);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_document_ids
+    ON semantic_cache USING gin (document_ids);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_embedding_hnsw
+    ON semantic_cache USING hnsw (embedding vector_cosine_ops);
+
+CREATE TABLE IF NOT EXISTS compliance_document_versions (
+    document_name TEXT PRIMARY KEY,
+    content_sha256 TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE OR REPLACE FUNCTION fn_invalidate_semantic_cache_on_shipment_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'DELETE') THEN
+        DELETE FROM semantic_cache
+        WHERE tenant_id = OLD.tenant_id
+          AND (UPPER(OLD.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids));
+        RETURN OLD;
+    ELSIF (TG_OP = 'UPDATE') THEN
+        IF (
+            OLD.tenant_id IS DISTINCT FROM NEW.tenant_id
+            OR OLD.owner_user_id IS DISTINCT FROM NEW.owner_user_id
+            OR OLD.product_type IS DISTINCT FROM NEW.product_type
+            OR OLD.quantity IS DISTINCT FROM NEW.quantity
+            OR OLD.origin_port IS DISTINCT FROM NEW.origin_port
+            OR OLD.origin_country IS DISTINCT FROM NEW.origin_country
+            OR OLD.destination_port IS DISTINCT FROM NEW.destination_port
+            OR OLD.destination_country IS DISTINCT FROM NEW.destination_country
+            OR OLD.carrier IS DISTINCT FROM NEW.carrier
+            OR OLD.vessel_name IS DISTINCT FROM NEW.vessel_name
+            OR OLD.status IS DISTINCT FROM NEW.status
+            OR OLD.eta_utc IS DISTINCT FROM NEW.eta_utc
+            OR OLD.cargo_description IS DISTINCT FROM NEW.cargo_description
+            OR OLD.required_temp_c IS DISTINCT FROM NEW.required_temp_c
+            OR OLD.current_temp_c IS DISTINCT FROM NEW.current_temp_c
+            OR OLD.cold_chain_status IS DISTINCT FROM NEW.cold_chain_status
+            OR OLD.hs_code IS DISTINCT FROM NEW.hs_code
+            OR OLD.incoterms IS DISTINCT FROM NEW.incoterms
+            OR OLD.cargo_value_usd IS DISTINCT FROM NEW.cargo_value_usd
+            OR OLD.is_hazmat IS DISTINCT FROM NEW.is_hazmat
+            OR OLD.hazmat_class IS DISTINCT FROM NEW.hazmat_class
+            OR OLD.customs_status IS DISTINCT FROM NEW.customs_status
+            OR OLD.risk_notes IS DISTINCT FROM NEW.risk_notes
+        ) THEN
+            DELETE FROM semantic_cache
+            WHERE (
+                tenant_id = OLD.tenant_id
+                AND (UPPER(OLD.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids))
+            )
+            OR (
+                tenant_id = NEW.tenant_id
+                AND (UPPER(NEW.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids))
+            );
+        END IF;
+        RETURN NEW;
+    ELSIF (TG_OP = 'INSERT') THEN
+        DELETE FROM semantic_cache
+        WHERE tenant_id = NEW.tenant_id
+          AND (UPPER(NEW.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids));
+        RETURN NEW;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_shipments_invalidate_semantic_cache ON shipments;
+CREATE TRIGGER trg_shipments_invalidate_semantic_cache
+AFTER INSERT OR UPDATE OR DELETE ON shipments
+FOR EACH ROW
+EXECUTE FUNCTION fn_invalidate_semantic_cache_on_shipment_change();
+
 -- 6. Strictly enforce read-only permissions for `routewise_readonly`
 REVOKE ALL ON DATABASE routewise FROM routewise_readonly;
 GRANT CONNECT ON DATABASE routewise TO routewise_readonly;

@@ -285,6 +285,7 @@ class LLMGateway:
                 logger.warning(
                     "Groq native tool calling failed (%s); falling back to JSON/deterministic planner.",
                     type(exc).__name__,
+                    extra={"event": "llm_planning_failed", "error_type": type(exc).__name__},
                 )
 
         try:
@@ -293,6 +294,7 @@ class LLMGateway:
             logger.warning(
                 "LLM tool planning failed (%s); falling back to deterministic router.",
                 type(exc).__name__,
+                extra={"event": "llm_planning_failed", "error_type": type(exc).__name__},
             )
             return None
 
@@ -360,6 +362,7 @@ class LLMGateway:
             logger.warning(
                 "LLM synthesis failed (%s); falling back to structured grounded synthesis.",
                 type(exc).__name__,
+                extra={"event": "llm_synthesis_failed", "error_type": type(exc).__name__},
             )
             return None
 

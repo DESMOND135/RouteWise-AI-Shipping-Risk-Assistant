@@ -32,7 +32,11 @@ from typing import Any, Iterator, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from routewise.cache.semantic_cache import SemanticCache
+from routewise.cache.semantic_cache import (
+    ALL_COMPLIANCE_DOCS_TAG,
+    ALL_SHIPMENTS_TAG,
+    SemanticCache,
+)
 from routewise.config import Settings
 from routewise.hitl.review_queue import HitlReviewQueue
 from routewise.llm.gateway import LLMGateway
@@ -1060,6 +1064,35 @@ class RouteWiseOrchestrator:
             and not state.get("llm_degraded", False)
         )
         if should_cache:
+            traces_list = state.get("tool_traces") or []
+            cache_shipments: set[str] = {
+                str(s).strip().upper()
+                for s in (state.get("referenced_shipment_ids") or [])
+                if str(s).strip()
+            }
+            for m in _SHIPMENT_ID_RE.findall(state.get("sanitized_question") or ""):
+                cache_shipments.add(m.upper())
+            if any(
+                t.get("tool_name") == "shipment_tool"
+                and not (t.get("arguments") or {}).get("shipment_id")
+                for t in traces_list
+            ):
+                cache_shipments.add(ALL_SHIPMENTS_TAG)
+
+            cache_docs: set[str] = set()
+            for cit in state.get("citations") or []:
+                doc_name = str(cit.get("document_name") or "").strip()
+                if doc_name:
+                    cache_docs.add(doc_name)
+            rag_obj = state.get("rag_result") or {}
+            for p in rag_obj.get("passages") or []:
+                doc_name = str(p.get("document_name") or "").strip()
+                if doc_name:
+                    cache_docs.add(doc_name)
+            if any(t.get("tool_name") == "compliance_rag_tool" for t in traces_list) and not cache_docs:
+                cache_docs.add(ALL_COMPLIANCE_DOCS_TAG)
+
+            visible_docs = sorted(d for d in cache_docs if d != ALL_COMPLIANCE_DOCS_TAG)
             self.semantic_cache.store(
                 tenant_id=tenant_id,
                 user_id=user_id,
@@ -1067,12 +1100,14 @@ class RouteWiseOrchestrator:
                 payload={
                     "answer": final_answer,
                     "citations": state.get("citations", []),
-                    "tool_calls": state.get("tool_traces", []),
+                    "tool_calls": traces_list,
                     "referenced_shipment_ids": state.get("referenced_shipment_ids", []),
+                    "referenced_document_ids": visible_docs,
                     "hitl": state.get("hitl_summary", HitlReviewSummary().model_dump()),
                     "mode": state.get("mode", self.llm_gateway.effective_mode),
                 },
-                shipment_ids=state.get("referenced_shipment_ids", []),
+                shipment_ids=sorted(cache_shipments),
+                document_ids=sorted(cache_docs),
             )
         return {}
 

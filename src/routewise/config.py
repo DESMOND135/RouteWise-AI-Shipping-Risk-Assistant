@@ -71,12 +71,13 @@ class Settings(BaseSettings):
     enable_paddle_ocr: bool = False
     enable_vlm_extraction: bool = False
 
-    # Semantic Cache
-    cache_backend: Literal["memory", "redis"] = "memory"
+    # Semantic Cache (default: persistent database table with 90-day TTL)
+    cache_backend: Literal["database", "postgresql", "memory", "redis"] = "database"
     redis_url: str = "redis://localhost:6379/0"
     semantic_cache_enabled: bool = True
     semantic_cache_threshold: float = Field(default=0.90, ge=0.5, le=0.999)
-    semantic_cache_ttl_seconds: int = Field(default=1800, ge=10)
+    semantic_cache_ttl_seconds: int = Field(default=90 * 86400, ge=1)
+    semantic_cache_cleanup_interval_seconds: int = Field(default=300, ge=1)
 
     # LLM Gateway (demo = offline mock default; groq = optional free-tier hosted LLM)
     llm_provider: Literal["demo", "groq", "ollama", "litellm", "openai_compatible"] = "demo"

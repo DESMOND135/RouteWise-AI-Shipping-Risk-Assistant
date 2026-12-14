@@ -204,3 +204,53 @@ class ShipmentRepository:
 
     def list_for_tenant(self, tenant_id: str, limit: int = 20) -> list[dict[str, Any]]:
         return self.search_shipments(tenant_id=tenant_id, limit=limit)
+
+    def update_shipment_fields(
+        self,
+        tenant_id: str,
+        shipment_id: str,
+        *,
+        status: str | None = None,
+        eta_utc: str | None = None,
+        current_temp_c: float | None = None,
+        cold_chain_status: str | None = None,
+        customs_status: str | None = None,
+        risk_notes: str | None = None,
+    ) -> bool:
+        """Administrative/loader shipment update path (never exposed to the read-only ShipmentTool).
+
+        Executing an UPDATE on `shipments` automatically fires the database trigger
+        `trg_shipments_invalidate_semantic_cache`, purging stale cached answers for this shipment.
+        """
+        assignments: list[str] = []
+        params: list[Any] = []
+        field_map: list[tuple[str, Any]] = [
+            ("status", status),
+            ("eta_utc", eta_utc),
+            ("current_temp_c", current_temp_c),
+            ("cold_chain_status", cold_chain_status),
+            ("customs_status", customs_status),
+            ("risk_notes", risk_notes),
+        ]
+        for col, val in field_map:
+            if val is not None:
+                assignments.append(f"{col} = %s")
+                params.append(val)
+        if not assignments:
+            return False
+
+        if self.db.backend == "postgresql":
+            assignments.append("updated_at = NOW()")
+        else:
+            assignments.append("updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')")
+
+        params.extend([tenant_id, shipment_id.strip()])
+        sql = f"""
+        UPDATE shipments
+        SET {', '.join(assignments)}
+        WHERE tenant_id = %s AND UPPER(shipment_id) = UPPER(%s)
+        """
+        with self.db.write_connection() as conn:
+            updated = self.db.execute_write(conn, sql, tuple(params))
+            conn.commit()
+        return updated > 0

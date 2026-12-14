@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "routewise-ai"
 version = "0.1.0"
-description = "RouteWise AI — Local prototype of an international shipping risk assistant using FastAPI, Streamlit, LangGraph, RAG, PostgreSQL, Redis, and Weaviate."
+description = "RouteWise AI — Maritime dairy cold-chain shipping risk assistant built with FastAPI, Streamlit, LangGraph, hybrid RAG, PostgreSQL, Redis, and Prometheus/Grafana observability."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

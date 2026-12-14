@@ -29,7 +29,9 @@ services:
       - key: EMBEDDING_PROVIDER
         value: hashing
       - key: CACHE_BACKEND
-        value: memory # Switch to "redis" + set REDIS_URL if adding Upstash Redis Free Tier
+        value: database # Persistent semantic_cache table in Neon PostgreSQL (pgvector cosine + 90-day TTL)
+      - key: SEMANTIC_CACHE_TTL_SECONDS
+        value: "7776000" # 90 days (90 * 86400s); applies ONLY to semantic_cache, not shipments or conversations
       - key: LLM_PROVIDER
         value: groq
       - key: GROQ_API_KEY

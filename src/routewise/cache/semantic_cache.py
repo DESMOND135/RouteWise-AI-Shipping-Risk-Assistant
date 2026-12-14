@@ -1,25 +1,29 @@
-"""Tenant- and user-isolated Semantic Cache with shipment-ID invalidation.
+"""Tenant- and user-isolated Semantic Cache backed by PostgreSQL (pgvector), SQLite, Redis, or memory.
 
-How vector similarity search works across backends:
-1. Redis Stack (`redis/redis-stack-server` in `docker-compose.yml`):
-   - Bundles the RediSearch module (`FT.CREATE`, `FT.SEARCH`), which performs native
-     vector KNN similarity search inside Redis over HNSW/FLAT FLOAT32 vectors,
-     pre-filtered by `@tenant_id` and `@user_id` tags so cross-tenant hits are impossible.
-2. Plain Redis (if a user runs standard `redis:7` without RediSearch):
-   - Automatically detects that `FT._LIST` is unavailable and falls back to storing
-     JSON+vector blobs in Redis Hashes under `rw:cache:{tenant}:{user}:*` with TTL,
-     computing cosine similarity in Python (NumPy).
-3. In-memory fallback (`CACHE_BACKEND=memory` or Redis unreachable):
-   - Identical isolation, threshold, TTL, follow-up bypass, and shipment invalidation
-     semantics for zero-Docker local runs and CI tests.
+Backend modes (`CACHE_BACKEND`):
+1. `database` / `postgresql` (default for local persistence and online Neon PostgreSQL deployment):
+   - Stores cached questions, embeddings, answers, tenant_id, user_id, shipment_ids,
+     document_ids, created_at, and expires_at (90-day default TTL) in the dedicated
+     `semantic_cache` table without modifying `shipments` or `conversations`.
+   - When connected to PostgreSQL with the `pgvector` extension available (such as Neon),
+     similarity search executes natively inside PostgreSQL using cosine distance
+     (`1.0 - (embedding <=> query_vec::vector)`) backed by an HNSW index
+     (`vector_cosine_ops`) and strict `tenant_id` + `user_id` + `expires_at > NOW()` filters.
+   - When connected to SQLite or a PostgreSQL server without `pgvector`, vectors are read
+     from `embedding_json` for `(tenant_id, user_id)` active entries and scored with
+     NumPy cosine similarity.
+2. `redis` (optional):
+   - Uses Redis Stack RediSearch KNN (`FT.SEARCH`) when available, or Redis Hashes + NumPy.
+3. `memory` (fast ephemeral mode for isolated unit tests):
+   - In-process dictionary with identical isolation, TTL, follow-up bypass, and invalidation.
 
-Cache invalidation & future production extension:
-- Implemented here: Explicit event-driven invalidation by `(tenant_id, shipment_id)`
-  via a reverse index (`shipment_id -> cache keys`) and API endpoint
-  `POST /api/v1/shipments/{shipment_id}/invalidate-cache`.
-- Future production extension (NOT implemented): PostgreSQL logical replication +
-  Debezium CDC streaming `shipments` row updates into Kafka/Redis Streams to invoke
-  `invalidate_by_shipment()` automatically whenever shipment status/ETA changes.
+Automatic invalidation design:
+- Direct or application-driven `INSERT`, `UPDATE` (with changed columns), or `DELETE` on
+  `shipments` fires the database trigger `trg_shipments_invalidate_semantic_cache`,
+  atomically removing affected rows in `semantic_cache` even below the 90-day TTL.
+- Compliance PDF additions, edits, or removals detected via SHA-256 digests in
+  `compliance_document_versions` during ingestion or startup invoke
+  `invalidate_by_documents()` to purge stale compliance cache rows immediately.
 """
 
 from __future__ import annotations
@@ -29,7 +33,8 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -37,7 +42,13 @@ from routewise.config import Settings
 from routewise.observability.logging_config import get_logger
 from routewise.rag.embeddings import BaseEmbedder
 
+if TYPE_CHECKING:
+    from routewise.storage.database import DatabaseManager
+
 logger = get_logger("routewise.cache.semantic_cache")
+
+ALL_SHIPMENTS_TAG = "__ALL_SHIPMENTS__"
+ALL_COMPLIANCE_DOCS_TAG = "__ALL_COMPLIANCE_DOCS__"
 
 _SHIPMENT_ID_RE = re.compile(r"\bSHP-\d{4}-\d{4}\b", re.IGNORECASE)
 _FOLLOWUP_PATTERNS = re.compile(
@@ -50,10 +61,10 @@ _FOLLOWUP_PATTERNS = re.compile(
 def is_context_dependent_followup(question: str, has_prior_turns: bool) -> bool:
     """Detect follow-up prompts that depend on earlier conversation turns.
 
-    To avoid unsafe or misleading semantic cache hits (e.g., "What about its weather?"
-    matching a different shipment from an earlier conversation), we bypass semantic
-    caching whenever prior turns exist and the query relies on anaphora/ellipsis
-    without naming a self-contained shipment ID.
+    To avoid unsafe or misleading semantic cache hits (for example, "What about its weather?"
+    matching a different shipment from an earlier conversation), semantic caching is bypassed
+    whenever prior turns exist and the query relies on pronouns or ellipsis without naming
+    an explicit shipment ID.
     """
     if not has_prior_turns:
         return False
@@ -63,7 +74,6 @@ def is_context_dependent_followup(question: str, has_prior_turns: bool) -> bool:
         return False
     if _FOLLOWUP_PATTERNS.search(stripped):
         return True
-    # Very short questions in an ongoing thread (e.g. "Weather?", "Any holds?") are usually contextual
     return len(stripped.split()) <= 5
 
 
@@ -76,6 +86,8 @@ class CacheEntry:
     vector: list[float]
     payload: dict[str, Any]
     shipment_ids: list[str] = field(default_factory=list)
+    document_ids: list[str] = field(default_factory=list)
+    created_at: float = 0.0
     expires_at: float = 0.0
 
 
@@ -89,26 +101,73 @@ class CacheLookupResult:
 
 
 class SemanticCache:
-    """Unified semantic cache supporting Redis Stack (RediSearch), plain Redis, and in-memory."""
+    """Unified semantic cache supporting PostgreSQL (pgvector), SQLite, Redis, and memory."""
 
     INDEX_NAME = "idx:routewise_semcache"
+    PGVECTOR_FIXED_DIM = 384
 
-    def __init__(self, embedder: BaseEmbedder, settings: Settings) -> None:
+    def __init__(
+        self,
+        embedder: BaseEmbedder,
+        settings: Settings,
+        db: DatabaseManager | None = None,
+    ) -> None:
         self.embedder = embedder
         self.settings = settings
         self.enabled = settings.semantic_cache_enabled
         self.threshold = settings.semantic_cache_threshold
-        self.ttl = settings.semantic_cache_ttl_seconds
+        self.ttl: float = float(settings.semantic_cache_ttl_seconds)
+        self.cleanup_interval_seconds: float = float(
+            getattr(settings, "semantic_cache_cleanup_interval_seconds", 300)
+        )
+        self._last_cleanup_monotonic: float = 0.0
+
         self.backend_name = "memory"
+        self._db: DatabaseManager | None = None
         self._redis = None
         self._redisearch_available = False
 
-        # In-memory store (used when CACHE_BACKEND=memory or Redis unavailable)
+        # Ephemeral store (used when CACHE_BACKEND=memory or external cache unreachable)
         self._mem_entries: dict[str, CacheEntry] = {}
         self._mem_shipment_idx: dict[tuple[str, str], set[str]] = {}
+        self._mem_doc_idx: dict[str, set[str]] = {}
 
-        if settings.cache_backend == "redis":
+        if settings.cache_backend in ("database", "postgresql"):
+            self._init_database(db)
+        elif settings.cache_backend == "redis":
             self._init_redis(settings.redis_url)
+
+    def _init_database(self, db: DatabaseManager | None) -> None:
+        try:
+            if db is None:
+                from routewise.storage.database import DatabaseManager
+
+                db = DatabaseManager(self.settings)
+                db.init_schema()
+            self._db = db
+            if db.backend == "postgresql":
+                if db.pgvector_enabled and self.embedder.dimension == self.PGVECTOR_FIXED_DIM:
+                    self.backend_name = "postgresql_pgvector"
+                else:
+                    self.backend_name = "postgresql_jsonb_cosine"
+            else:
+                self.backend_name = "sqlite_cosine"
+
+            if self.enabled:
+                self.cleanup_expired()
+            logger.info(
+                "SemanticCache initialized on database backend (%s, ttl=%ds)",
+                self.backend_name,
+                int(self.ttl),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Database semantic cache initialization failed (%s); falling back to memory.",
+                type(exc).__name__,
+                extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+            )
+            self._db = None
+            self.backend_name = "memory_fallback"
 
     def _init_redis(self, redis_url: str) -> None:
         try:
@@ -164,10 +223,24 @@ class SemanticCache:
             logger.info("RediSearch module not available (%s); using Redis hash cosine mode.", exc)
             return False
 
+    def _use_pgvector(self, vec_dim: int) -> bool:
+        return bool(
+            self._db is not None
+            and self._db.backend == "postgresql"
+            and self._db.pgvector_enabled
+            and vec_dim == self.PGVECTOR_FIXED_DIM
+        )
+
+    @staticmethod
+    def _format_pgvector(vec: list[float]) -> str:
+        return "[" + ",".join(f"{float(v):.7f}" for v in vec) + "]"
+
     @staticmethod
     def _cosine(a: list[float], b: list[float]) -> float:
         va = np.asarray(a, dtype=np.float32)
         vb = np.asarray(b, dtype=np.float32)
+        if va.shape != vb.shape:
+            return 0.0
         denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
         if denom < 1e-12:
             return 0.0
@@ -176,6 +249,58 @@ class SemanticCache:
     @staticmethod
     def _escape_tag(val: str) -> str:
         return re.sub(r"([^A-Za-z0-9_])", r"\\\1", val)
+
+    def _maybe_cleanup_expired(self) -> None:
+        now_mono = time.monotonic()
+        if (now_mono - self._last_cleanup_monotonic) >= self.cleanup_interval_seconds:
+            self._last_cleanup_monotonic = now_mono
+            self.cleanup_expired()
+
+    def cleanup_expired(self) -> int:
+        """Delete expired rows strictly from `semantic_cache` (never shipments or conversations)."""
+        now_epoch = time.time()
+        now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+
+        if self._db is not None:
+            try:
+                with self._db.write_connection() as conn:
+                    if self._db.backend == "postgresql":
+                        removed = self._db.execute_write(
+                            conn,
+                            "DELETE FROM semantic_cache WHERE expires_at <= %s",
+                            (now_dt,),
+                        )
+                    else:
+                        removed = self._db.execute_write(
+                            conn,
+                            "DELETE FROM semantic_cache WHERE expires_at_epoch <= %s",
+                            (now_epoch,),
+                        )
+                    conn.commit()
+                self._last_cleanup_monotonic = time.monotonic()
+                if removed > 0:
+                    logger.info(
+                        "Cleaned up %d expired semantic_cache entries.",
+                        removed,
+                        extra={"event": "semantic_cache_cleanup", "removed": removed},
+                    )
+                return removed
+            except Exception as exc:
+                logger.warning(
+                    "Database semantic cache cleanup failed (%s).",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
+                return 0
+
+        if self._redis is not None:
+            # Redis enforces per-key TTL automatically via EXPIRE.
+            return 0
+
+        expired_keys = [k for k, e in self._mem_entries.items() if e.expires_at <= now_epoch]
+        for k in expired_keys:
+            self._delete_memory_key(k)
+        return len(expired_keys)
 
     def lookup(
         self,
@@ -194,9 +319,12 @@ class SemanticCache:
             logger.info("Semantic cache BYPASS_CONTEXTUAL", extra={"cache_status": "BYPASS_CONTEXTUAL"})
             return CacheLookupResult(hit=False, status="BYPASS_CONTEXTUAL")
 
+        self._maybe_cleanup_expired()
         q_vec = self.embedder.embed_query(question)
 
-        if self._redis is not None:
+        if self._db is not None:
+            result = self._lookup_database(tenant_id, user_id, q_vec)
+        elif self._redis is not None:
             result = (
                 self._lookup_redisearch(tenant_id, user_id, q_vec)
                 if self._redisearch_available
@@ -214,6 +342,120 @@ class SemanticCache:
         )
         return result
 
+    def _lookup_database(
+        self, tenant_id: str, user_id: str, q_vec: list[float]
+    ) -> CacheLookupResult:
+        assert self._db is not None
+        now_epoch = time.time()
+        now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+        vec_dim = len(q_vec)
+
+        try:
+            with self._db.write_connection() as conn:
+                if self._use_pgvector(vec_dim):
+                    vec_str = self._format_pgvector(q_vec)
+                    row = self._db.execute_fetchone(
+                        conn,
+                        """
+                        SELECT cache_key,
+                               payload_json,
+                               1.0 - (embedding <=> %s::vector) AS similarity
+                        FROM semantic_cache
+                        WHERE tenant_id = %s
+                          AND user_id = %s
+                          AND expires_at > %s
+                          AND embedding IS NOT NULL
+                          AND embedding_dim = %s
+                        ORDER BY embedding <=> %s::vector ASC
+                        LIMIT 1
+                        """,
+                        (vec_str, tenant_id, user_id, now_dt, vec_dim, vec_str),
+                    )
+                    if not row:
+                        return CacheLookupResult(hit=False, status="MISS")
+                    sim = max(0.0, float(row["similarity"]))
+                    raw_payload = row["payload_json"]
+                    payload = (
+                        json.loads(raw_payload)
+                        if isinstance(raw_payload, str)
+                        else dict(raw_payload)
+                    )
+                    if sim >= self.threshold:
+                        return CacheLookupResult(
+                            hit=True,
+                            status="HIT",
+                            similarity=round(sim, 4),
+                            payload=payload,
+                            cache_key=str(row["cache_key"]),
+                        )
+                    return CacheLookupResult(
+                        hit=False,
+                        status="MISS",
+                        similarity=round(sim, 4),
+                    )
+
+                # PostgreSQL JSONB fallback or SQLite mode
+                if self._db.backend == "postgresql":
+                    rows = self._db.execute_fetchall(
+                        conn,
+                        """
+                        SELECT cache_key, embedding_json, payload_json
+                        FROM semantic_cache
+                        WHERE tenant_id = %s
+                          AND user_id = %s
+                          AND expires_at > %s
+                          AND embedding_dim = %s
+                        """,
+                        (tenant_id, user_id, now_dt, vec_dim),
+                    )
+                else:
+                    rows = self._db.execute_fetchall(
+                        conn,
+                        """
+                        SELECT cache_key, embedding_json, payload_json
+                        FROM semantic_cache
+                        WHERE tenant_id = %s
+                          AND user_id = %s
+                          AND expires_at_epoch > %s
+                          AND embedding_dim = %s
+                        """,
+                        (tenant_id, user_id, now_epoch, vec_dim),
+                    )
+
+            best_sim = -1.0
+            best_payload: dict[str, Any] | None = None
+            best_key: str | None = None
+            for r in rows:
+                raw_emb = r["embedding_json"]
+                emb_list = json.loads(raw_emb) if isinstance(raw_emb, str) else list(raw_emb)
+                sim = self._cosine(q_vec, emb_list)
+                if sim > best_sim:
+                    best_sim = sim
+                    raw_p = r["payload_json"]
+                    best_payload = json.loads(raw_p) if isinstance(raw_p, str) else dict(raw_p)
+                    best_key = str(r["cache_key"])
+
+            if best_payload is not None and best_sim >= self.threshold:
+                return CacheLookupResult(
+                    hit=True,
+                    status="HIT",
+                    similarity=round(best_sim, 4),
+                    payload=best_payload,
+                    cache_key=best_key,
+                )
+            return CacheLookupResult(
+                hit=False,
+                status="MISS",
+                similarity=round(best_sim, 4) if best_sim >= 0 else None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Database semantic cache lookup failed (%s); treating as cache miss.",
+                type(exc).__name__,
+                extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+            )
+            return CacheLookupResult(hit=False, status="MISS")
+
     def _lookup_memory(self, tenant_id: str, user_id: str, q_vec: list[float]) -> CacheLookupResult:
         now = time.time()
         expired_keys = [k for k, e in self._mem_entries.items() if e.expires_at <= now]
@@ -223,7 +465,6 @@ class SemanticCache:
         best_sim = -1.0
         best_entry: CacheEntry | None = None
         for entry in self._mem_entries.values():
-            # STRICT tenant + user isolation
             if entry.tenant_id != tenant_id or entry.user_id != user_id:
                 continue
             sim = self._cosine(q_vec, entry.vector)
@@ -270,7 +511,6 @@ class SemanticCache:
                 "DIALECT",
                 "2",
             )
-            # res format: [total_count, key1, [field1, val1, ...]]
             if not res or int(res[0]) == 0:
                 return CacheLookupResult(hit=False, status="MISS")
             key_bytes = res[1]
@@ -292,7 +532,11 @@ class SemanticCache:
                 )
             return CacheLookupResult(hit=False, status="MISS", similarity=round(similarity, 4))
         except Exception as exc:
-            logger.warning("RediSearch lookup failed (%s); treating as cache miss.", exc)
+            logger.warning(
+                "RediSearch lookup failed (%s); treating as cache miss.",
+                type(exc).__name__,
+                extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+            )
             return CacheLookupResult(hit=False, status="MISS")
 
     def _lookup_redis_hash(
@@ -327,7 +571,11 @@ class SemanticCache:
                 similarity=round(best_sim, 4) if best_sim >= 0 else None,
             )
         except Exception as exc:
-            logger.warning("Redis hash lookup failed (%s); treating as cache miss.", exc)
+            logger.warning(
+                "Redis hash lookup failed (%s); treating as cache miss.",
+                type(exc).__name__,
+                extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+            )
             return CacheLookupResult(hit=False, status="MISS")
 
     def store(
@@ -337,6 +585,7 @@ class SemanticCache:
         question: str,
         payload: dict[str, Any],
         shipment_ids: list[str] | None = None,
+        document_ids: list[str] | None = None,
     ) -> str | None:
         """Store a cacheable response scoped strictly to `(tenant_id, user_id)`."""
         if not self.enabled:
@@ -344,10 +593,126 @@ class SemanticCache:
 
         q_vec = self.embedder.embed_query(question)
         cache_key = f"rw:sc:{tenant_id}:{user_id}:{uuid.uuid4().hex[:12]}"
-        norm_shipments = sorted({s.upper() for s in (shipment_ids or [])})
+        norm_shipments = sorted({s.strip().upper() for s in (shipment_ids or []) if s and s.strip()})
+        norm_docs = sorted({d.strip() for d in (document_ids or []) if d and d.strip()})
+        now_epoch = time.time()
+        exp_epoch = now_epoch + float(self.ttl)
+        now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+        exp_dt = datetime.fromtimestamp(exp_epoch, tz=timezone.utc)
+        answer_text = str(payload.get("answer") or "")
+
+        if self._db is not None:
+            try:
+                payload_str = json.dumps(payload)
+                emb_str = json.dumps(q_vec)
+                vec_dim = len(q_vec)
+                with self._db.write_connection() as conn:
+                    if self._use_pgvector(vec_dim):
+                        vec_literal = self._format_pgvector(q_vec)
+                        self._db.execute_write(
+                            conn,
+                            """
+                            INSERT INTO semantic_cache (
+                                cache_key, tenant_id, user_id, question, answer,
+                                payload_json, embedding_json, embedding_dim, embedding,
+                                shipment_ids, document_ids, created_at, expires_at
+                            ) VALUES (
+                                %s, %s, %s, %s, %s,
+                                %s::jsonb, %s::jsonb, %s, %s::vector,
+                                %s, %s, %s, %s
+                            )
+                            """,
+                            (
+                                cache_key,
+                                tenant_id,
+                                user_id,
+                                question,
+                                answer_text,
+                                payload_str,
+                                emb_str,
+                                vec_dim,
+                                vec_literal,
+                                norm_shipments,
+                                norm_docs,
+                                now_dt,
+                                exp_dt,
+                            ),
+                        )
+                    elif self._db.backend == "postgresql":
+                        self._db.execute_write(
+                            conn,
+                            """
+                            INSERT INTO semantic_cache (
+                                cache_key, tenant_id, user_id, question, answer,
+                                payload_json, embedding_json, embedding_dim,
+                                shipment_ids, document_ids, created_at, expires_at
+                            ) VALUES (
+                                %s, %s, %s, %s, %s,
+                                %s::jsonb, %s::jsonb, %s,
+                                %s, %s, %s, %s
+                            )
+                            """,
+                            (
+                                cache_key,
+                                tenant_id,
+                                user_id,
+                                question,
+                                answer_text,
+                                payload_str,
+                                emb_str,
+                                vec_dim,
+                                norm_shipments,
+                                norm_docs,
+                                now_dt,
+                                exp_dt,
+                            ),
+                        )
+                    else:
+                        self._db.execute_write(
+                            conn,
+                            """
+                            INSERT INTO semantic_cache (
+                                cache_key, tenant_id, user_id, question, answer,
+                                payload_json, embedding_json, embedding_dim,
+                                shipment_ids, document_ids,
+                                created_at, expires_at, expires_at_epoch
+                            ) VALUES (
+                                %s, %s, %s, %s, %s,
+                                %s, %s, %s,
+                                %s, %s,
+                                %s, %s, %s
+                            )
+                            """,
+                            (
+                                cache_key,
+                                tenant_id,
+                                user_id,
+                                question,
+                                answer_text,
+                                payload_str,
+                                emb_str,
+                                vec_dim,
+                                json.dumps(norm_shipments),
+                                json.dumps(norm_docs),
+                                now_dt.isoformat(),
+                                exp_dt.isoformat(),
+                                exp_epoch,
+                            ),
+                        )
+                    conn.commit()
+                self._maybe_cleanup_expired()
+                return cache_key
+            except Exception as exc:
+                logger.warning(
+                    "Database semantic cache store failed (%s); skipping cache write.",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
+                return None
 
         if self._redis is not None:
             try:
+                ttl_int = max(1, int(round(self.ttl)))
                 vec_bytes = np.asarray(q_vec, dtype=np.float32).tobytes()
                 pipe = self._redis.pipeline()
                 pipe.hset(
@@ -360,15 +725,23 @@ class SemanticCache:
                         "payload": json.dumps(payload),
                     },
                 )
-                pipe.expire(cache_key, self.ttl)
+                pipe.expire(cache_key, ttl_int)
                 for shp_id in norm_shipments:
                     idx_key = f"rw:shp_idx:{tenant_id}:{shp_id}"
                     pipe.sadd(idx_key, cache_key)
-                    pipe.expire(idx_key, self.ttl + 60)
+                    pipe.expire(idx_key, ttl_int + 60)
+                for doc_id in norm_docs:
+                    d_key = f"rw:doc_idx:{doc_id}"
+                    pipe.sadd(d_key, cache_key)
+                    pipe.expire(d_key, ttl_int + 60)
                 pipe.execute()
                 return cache_key
             except Exception as exc:
-                logger.warning("Redis store failed (%s); skipping cache write.", exc)
+                logger.warning(
+                    "Redis store failed (%s); skipping cache write.",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
                 return None
 
         entry = CacheEntry(
@@ -379,11 +752,15 @@ class SemanticCache:
             vector=q_vec,
             payload=dict(payload),
             shipment_ids=norm_shipments,
-            expires_at=time.time() + self.ttl,
+            document_ids=norm_docs,
+            created_at=now_epoch,
+            expires_at=exp_epoch,
         )
         self._mem_entries[cache_key] = entry
         for shp_id in norm_shipments:
             self._mem_shipment_idx.setdefault((tenant_id, shp_id), set()).add(cache_key)
+        for doc_id in norm_docs:
+            self._mem_doc_idx.setdefault(doc_id, set()).add(cache_key)
         return cache_key
 
     def _delete_memory_key(self, cache_key: str) -> None:
@@ -396,18 +773,73 @@ class SemanticCache:
                 bucket.discard(cache_key)
                 if not bucket:
                     self._mem_shipment_idx.pop((entry.tenant_id, shp_id), None)
+        for doc_id in entry.document_ids:
+            dbucket = self._mem_doc_idx.get(doc_id)
+            if dbucket:
+                dbucket.discard(cache_key)
+                if not dbucket:
+                    self._mem_doc_idx.pop(doc_id, None)
 
     def invalidate_by_shipment(self, tenant_id: str, shipment_id: str) -> int:
-        """Invalidate all cached answers referencing `(tenant_id, shipment_id)`."""
+        """Invalidate cached answers referencing `(tenant_id, shipment_id)` or tenant-wide shipment lists."""
         shp_upper = shipment_id.strip().upper()
+
+        if self._db is not None:
+            try:
+                with self._db.write_connection() as conn:
+                    if self._db.backend == "postgresql":
+                        deleted = self._db.execute_write(
+                            conn,
+                            """
+                            DELETE FROM semantic_cache
+                            WHERE tenant_id = %s
+                              AND (%s = ANY(shipment_ids) OR %s = ANY(shipment_ids))
+                            """,
+                            (tenant_id, shp_upper, ALL_SHIPMENTS_TAG),
+                        )
+                    else:
+                        deleted = self._db.execute_write(
+                            conn,
+                            """
+                            DELETE FROM semantic_cache
+                            WHERE tenant_id = %s
+                              AND EXISTS (
+                                  SELECT 1 FROM json_each(semantic_cache.shipment_ids)
+                                  WHERE value IN (%s, %s)
+                              )
+                            """,
+                            (tenant_id, shp_upper, ALL_SHIPMENTS_TAG),
+                        )
+                    conn.commit()
+                logger.info(
+                    "Invalidated %d database cached entries for tenant=%s shipment=%s",
+                    deleted,
+                    tenant_id,
+                    shp_upper,
+                    extra={"event": "semantic_cache_invalidated", "tenant_id": tenant_id},
+                )
+                return deleted
+            except Exception as exc:
+                logger.warning(
+                    "Database shipment cache invalidation failed (%s).",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
+                return 0
+
         if self._redis is not None:
             try:
-                idx_key = f"rw:shp_idx:{tenant_id}:{shp_upper}"
-                keys = list(self._redis.smembers(idx_key))
+                idx_keys = [
+                    f"rw:shp_idx:{tenant_id}:{shp_upper}",
+                    f"rw:shp_idx:{tenant_id}:{ALL_SHIPMENTS_TAG}",
+                ]
+                keys_set: set[Any] = set()
+                for ik in idx_keys:
+                    keys_set.update(self._redis.smembers(ik))
                 deleted = 0
-                if keys:
-                    deleted = int(self._redis.delete(*keys))
-                self._redis.delete(idx_key)
+                if keys_set:
+                    deleted = int(self._redis.delete(*list(keys_set)))
+                self._redis.delete(*idx_keys)
                 logger.info(
                     "Invalidated %d cached entries for tenant=%s shipment=%s",
                     deleted,
@@ -416,12 +848,18 @@ class SemanticCache:
                 )
                 return deleted
             except Exception as exc:
-                logger.warning("Redis shipment invalidation failed: %s", exc)
+                logger.warning(
+                    "Redis shipment invalidation failed (%s).",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
                 return 0
 
-        keys = list(self._mem_shipment_idx.pop((tenant_id, shp_upper), set()))
-        for k in keys:
-            self._mem_entries.pop(k, None)
+        keys = set(self._mem_shipment_idx.get((tenant_id, shp_upper), set())) | set(
+            self._mem_shipment_idx.get((tenant_id, ALL_SHIPMENTS_TAG), set())
+        )
+        for k in list(keys):
+            self._delete_memory_key(k)
         logger.info(
             "Invalidated %d in-memory cached entries for tenant=%s shipment=%s",
             len(keys),
@@ -430,17 +868,142 @@ class SemanticCache:
         )
         return len(keys)
 
+    def invalidate_by_documents(
+        self,
+        document_ids: list[str] | None = None,
+        invalidate_all_compliance: bool = False,
+    ) -> int:
+        """Invalidate cached compliance answers referencing modified/added/removed documents."""
+        targets = sorted(
+            {d.strip() for d in (document_ids or []) if d and d.strip()} | {ALL_COMPLIANCE_DOCS_TAG}
+        )
+        if not invalidate_all_compliance and not (document_ids or []):
+            return 0
+
+        if self._db is not None:
+            try:
+                with self._db.write_connection() as conn:
+                    if self._db.backend == "postgresql":
+                        if invalidate_all_compliance:
+                            deleted = self._db.execute_write(
+                                conn,
+                                "DELETE FROM semantic_cache WHERE cardinality(document_ids) > 0",
+                            )
+                        else:
+                            deleted = self._db.execute_write(
+                                conn,
+                                "DELETE FROM semantic_cache WHERE document_ids && %s::text[]",
+                                (targets,),
+                            )
+                    else:
+                        if invalidate_all_compliance:
+                            deleted = self._db.execute_write(
+                                conn,
+                                "DELETE FROM semantic_cache WHERE json_array_length(document_ids) > 0",
+                            )
+                        else:
+                            placeholders = ", ".join(["%s"] * len(targets))
+                            deleted = self._db.execute_write(
+                                conn,
+                                f"""
+                                DELETE FROM semantic_cache
+                                WHERE EXISTS (
+                                    SELECT 1 FROM json_each(semantic_cache.document_ids)
+                                    WHERE value IN ({placeholders})
+                                )
+                                """,
+                                tuple(targets),
+                            )
+                    conn.commit()
+                logger.info(
+                    "Invalidated %d database cached entries for compliance documents=%s",
+                    deleted,
+                    "ALL" if invalidate_all_compliance else document_ids,
+                    extra={"event": "semantic_cache_doc_invalidated"},
+                )
+                return deleted
+            except Exception as exc:
+                logger.warning(
+                    "Database compliance cache invalidation failed (%s).",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
+                return 0
+
+        if self._redis is not None:
+            try:
+                idx_keys = [f"rw:doc_idx:{d}" for d in targets]
+                keys_set: set[Any] = set()
+                for ik in idx_keys:
+                    keys_set.update(self._redis.smembers(ik))
+                deleted = int(self._redis.delete(*list(keys_set))) if keys_set else 0
+                if idx_keys:
+                    self._redis.delete(*idx_keys)
+                return deleted
+            except Exception as exc:
+                logger.warning(
+                    "Redis document invalidation failed (%s).",
+                    type(exc).__name__,
+                    extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+                )
+                return 0
+
+        if invalidate_all_compliance:
+            keys = {k for k, e in self._mem_entries.items() if e.document_ids}
+        else:
+            keys = set()
+            for d in targets:
+                keys.update(self._mem_doc_idx.get(d, set()))
+        for k in list(keys):
+            self._delete_memory_key(k)
+        return len(keys)
+
     def health_check(self) -> tuple[bool, str]:
         if not self.enabled:
             return True, "Disabled via SEMANTIC_CACHE_ENABLED=false"
+        ttl_days = round(self.ttl / 86400.0, 1)
+        if self._db is not None:
+            try:
+                now_epoch = time.time()
+                now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+                with self._db.write_connection() as conn:
+                    if self._db.backend == "postgresql":
+                        row = self._db.execute_fetchone(
+                            conn,
+                            "SELECT COUNT(*) AS cnt FROM semantic_cache WHERE expires_at > %s",
+                            (now_dt,),
+                        )
+                    else:
+                        row = self._db.execute_fetchone(
+                            conn,
+                            "SELECT COUNT(*) AS cnt FROM semantic_cache WHERE expires_at_epoch > %s",
+                            (now_epoch,),
+                        )
+                cnt = int(row["cnt"]) if row else 0
+                pgv_note = (
+                    f", pgvector={self._db.pgvector_version}"
+                    if (self._db.backend == "postgresql" and self._db.pgvector_enabled)
+                    else ""
+                )
+                return (
+                    True,
+                    f"Connected ({self.backend_name}{pgv_note}), active_entries={cnt}, "
+                    f"threshold={self.threshold}, ttl={int(self.ttl)}s ({ttl_days}d)",
+                )
+            except Exception as exc:
+                return False, f"Database cache error: {type(exc).__name__}"
         if self._redis is not None:
             try:
                 self._redis.ping()
-                return True, f"Connected ({self.backend_name}), threshold={self.threshold}, ttl={self.ttl}s"
+                return (
+                    True,
+                    f"Connected ({self.backend_name}), threshold={self.threshold}, "
+                    f"ttl={int(self.ttl)}s ({ttl_days}d)",
+                )
             except Exception as exc:
                 return False, f"Redis error: {type(exc).__name__}"
         return (
             True,
             f"Active ({self.backend_name}), entries={len(self._mem_entries)}, "
-            f"threshold={self.threshold}, ttl={self.ttl}s",
+            f"threshold={self.threshold}, ttl={int(self.ttl)}s ({ttl_days}d)",
         )

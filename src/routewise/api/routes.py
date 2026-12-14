@@ -1,16 +1,16 @@
-"""FastAPI application factory and endpoints (local session auth + JSON + true SSE streaming).
+"""FastAPI application factory and endpoints (HS256 JWT auth, JSON & SSE streaming, protected metrics).
 
-Authentication & Isolation Design (Local Development):
-- `POST /api/v1/auth/login` verifies salted PBKDF2-SHA256 password hashes in `local_users`
-  and issues a server-side session token stored hashed in `local_sessions`.
-- All chat, conversation, shipment, cache-invalidation, and user review-status endpoints
-  verify `Authorization: Bearer <token>` (or `X-Session-Token`) server-side and derive
-  `(tenant_id, user_id)` authoritatively from the verified session — NEVER trusting a
-  user_id or tenant_id supplied in the request body or query parameters.
-- Cross-user conversation access attempts (e.g., `user2` supplying `user1`'s
-  `conversation_id`) are explicitly denied with `HTTP 403 Forbidden`.
-- NOTE: This local session mechanism is strictly a local-development feature for testing
-  multi-user conversation isolation and is NOT a complete production authentication system.
+Authentication & Isolation Design:
+- `POST /api/v1/auth/login` verifies salted PBKDF2-HMAC-SHA256 password hashes in `local_users`
+  and issues a signed HS256 JWT. Logout records the token `jti` in `revoked_tokens`.
+- All chat, conversation, shipment, cache-invalidation, and review endpoints verify
+  `Authorization: Bearer <token>` (or `X-Session-Token`) server-side and derive
+  `(tenant_id, user_id, role)` from the verified JWT — ignoring any user_id or tenant_id
+  supplied in the request body or query parameters.
+- Cross-user conversation access attempts return `HTTP 403 Forbidden`, and reviewer/admin
+  endpoints require `role in ("admin", "reviewer")`.
+- Note: Suitable for single-team and demonstration deployments; lacks enterprise SSO/MFA
+  and login rate limiting.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import asyncio
 import base64
 import hmac
 import json
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -37,7 +38,7 @@ from routewise.auth.local_auth import (
 )
 from routewise.config import Settings
 from routewise.hitl.review_queue import ReviewAlreadyDecidedError, ReviewAuthorizationError
-from routewise.observability.logging_config import get_logger
+from routewise.observability.logging_config import get_logger, scrub_text
 from routewise.observability.metrics import (
     record_http_request,
     render_prometheus_text,
@@ -165,33 +166,54 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
 
     @app.exception_handler(ValueError)
     async def value_error_handler(_request: Request, exc: ValueError):
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return JSONResponse(status_code=400, content={"detail": scrub_text(str(exc))})
 
     @app.exception_handler(InvalidCredentialsError)
     async def invalid_creds_handler(_request: Request, exc: InvalidCredentialsError):
-        return JSONResponse(status_code=401, content={"detail": str(exc)})
+        return JSONResponse(status_code=401, content={"detail": scrub_text(str(exc))})
 
     @app.exception_handler(SessionAuthenticationError)
     async def session_auth_handler(_request: Request, exc: SessionAuthenticationError):
-        return JSONResponse(status_code=401, content={"detail": str(exc)})
+        return JSONResponse(status_code=401, content={"detail": scrub_text(str(exc))})
 
     @app.exception_handler(ConversationAccessError)
     async def conversation_access_error_handler(_request: Request, exc: ConversationAccessError):
-        return JSONResponse(status_code=403, content={"detail": str(exc)})
+        return JSONResponse(status_code=403, content={"detail": scrub_text(str(exc))})
+
+    def _is_database_exception(exc: Exception) -> bool:
+        if isinstance(exc, sqlite3.Error):
+            return True
+        mod = type(exc).__module__ or ""
+        return mod.startswith("psycopg")
 
     @app.exception_handler(Exception)
     async def generic_error_handler(_request: Request, exc: Exception):
+        if _is_database_exception(exc):
+            logger.error(
+                "Database operation failed (%s)",
+                type(exc).__name__,
+                extra={"event": "database_error", "error_type": type(exc).__name__},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "The database service is temporarily unavailable. "
+                        "Please try again shortly."
+                    )
+                },
+            )
         logger.error(
             "Unhandled API exception (%s)",
             type(exc).__name__,
-            extra={"error_type": type(exc).__name__},
+            extra={"event": "unhandled_api_error", "error_type": type(exc).__name__},
         )
         return JSONResponse(
             status_code=500,
             content={
                 "detail": (
                     "An internal error occurred while processing your request. "
-                    "Please check local server logs for details."
+                    "Please check server logs for details."
                 )
             },
         )
@@ -391,13 +413,20 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                     loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
                 except ConversationAccessError as exc:
                     loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
-                except Exception:
+                except Exception as exc:
+                    msg = (
+                        "The database service is temporarily unavailable. Please try again shortly."
+                        if _is_database_exception(exc)
+                        else "Unable to complete request safely. Check server logs for details."
+                    )
+                    logger.error(
+                        "Streaming chat failed (%s)",
+                        type(exc).__name__,
+                        extra={"event": "stream_error", "error_type": type(exc).__name__},
+                    )
                     loop.call_soon_threadsafe(
                         queue.put_nowait,
-                        (
-                            "error",
-                            {"detail": "Unable to complete request safely. Check local backend logs."},
-                        ),
+                        ("error", {"detail": msg}),
                     )
                 finally:
                     c.metrics_pusher.nudge()
@@ -502,9 +531,48 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             invalidated_cache_entries=removed,
             message=(
                 f"Invalidated {removed} cached answer(s) referencing {s_id.upper()} "
-                f"for tenant '{t_id}'. (Production extension: Debezium/PostgreSQL CDC.)"
+                f"for tenant '{t_id}'. Direct shipment updates also auto-invalidate via "
+                "trg_shipments_invalidate_semantic_cache."
             ),
         )
+
+    @app.post("/api/v1/cache/cleanup", tags=["cache"])
+    async def cleanup_expired_semantic_cache(request: Request) -> dict:
+        """Delete expired rows strictly from `semantic_cache` (admin/reviewer only)."""
+        c = _container(request)
+        _require_reviewer_session(request)
+        removed = c.semantic_cache.cleanup_expired()
+        return {
+            "expired_entries_removed": removed,
+            "backend": c.semantic_cache.backend_name,
+            "ttl_seconds": int(c.semantic_cache.ttl),
+        }
+
+    @app.post("/api/v1/compliance/reingest", tags=["cache"])
+    async def reingest_compliance_and_invalidate_cache(request: Request) -> dict:
+        """Re-index compliance PDFs and invalidate cached answers for modified/added/removed PDFs."""
+        from routewise.rag.ingestion import ingest_compliance_documents
+
+        c = _container(request)
+        _require_reviewer_session(request)
+        summary = await asyncio.to_thread(
+            ingest_compliance_documents,
+            c.settings.compliance_docs_dir,
+            c.embedder,
+            c.doc_store,
+            c.settings,
+            800,
+            120,
+            c.db,
+            c.semantic_cache,
+        )
+        return {
+            "documents_processed": summary.documents_processed,
+            "pages_extracted": summary.pages_extracted,
+            "chunks_indexed": summary.chunks_indexed,
+            "changed_documents": summary.changed_documents,
+            "invalidated_cache_entries": summary.invalidated_cache_entries,
+        }
 
     # ------------------------------------------------------------------
     # ------------------------------------------------------------------

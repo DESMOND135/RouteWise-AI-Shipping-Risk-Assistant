@@ -2,7 +2,7 @@
   "evaluation_type": "offline_deterministic",
   "is_real_ragas_run": false,
   "is_fictional_dataset": true,
-  "run_timestamp_utc": "2026-12-13T11:04:15.669169+00:00",
+  "run_timestamp_utc": "2026-12-14T11:10:57.199509+00:00",
   "model_used": "demo-deterministic (no LLM API key required)",
   "dataset_size": {
     "total": 17,

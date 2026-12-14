@@ -3,18 +3,15 @@
 Run locally (after starting the FastAPI backend with `uvicorn main:app --reload`):
     streamlit run app.py
 
-Local-Development Login & Per-User Isolation Design:
-- Before the chatbot opens, the user signs in with one of four fictional local-dev
-  accounts (`user1`, `user2`, `user3`, `user4`).
-- The backend verifies the salted PBKDF2 password hash and returns a server-side
-  session token (`Authorization: Bearer <token>`). All chat, conversation, shipment,
-  cache, and review calls are authenticated via this session token — the backend
-  NEVER trusts a frontend-supplied `user_id` or `tenant_id`.
-- Logging out revokes the server-side session and wipes all visible chat messages,
-  `conversation_id`, and queued prompts so another user can never see previous messages
-  or receive an in-flight streamed reply.
-- IMPORTANT: This local-development login and credential helper are strictly for local
-  testing (`APP_ENV=local`) and are NOT a complete production authentication system.
+Authentication & Per-User Isolation:
+- Users sign in via `POST /api/v1/auth/login` (`admin`, `user1`–`user4`), receiving a
+  signed HS256 JWT (`Authorization: Bearer <token>`).
+- The backend verifies the JWT on every request and derives `(tenant_id, user_id, role)`
+  server-side rather than trusting frontend parameters.
+- Logging out revokes the JWT `jti` on the server and clears `st.session_state` (`messages`,
+  `conversation_id`, `queued_prompt`, and `session_epoch`) so switching users never leaks
+  previous messages or in-flight streams.
+- Local credential helpers are shown only when `APP_ENV=local`.
 """
 
 from __future__ import annotations
@@ -923,7 +920,6 @@ def _render_evaluation_results_tab() -> None:
 def main() -> None:
     st.set_page_config(
         page_title="RouteWise AI — Maritime Dairy Cold-Chain Risk Assistant",
-        page_icon="🚢",
         layout="wide",
     )
 
@@ -1063,13 +1059,13 @@ def main() -> None:
             if health:
                 st.caption(f"Active Mode: `{health.get('mode', 'unknown')}`")
                 for comp_name, comp in health.get("components", {}).items():
-                    icon = (
-                        "✅"
+                    badge = (
+                        "[OK]"
                         if comp["status"] == "ok"
-                        else ("⚪" if comp["status"] == "disabled" else "⚠️")
+                        else ("[DISABLED]" if comp["status"] == "disabled" else "[DEGRADED]")
                     )
                     st.caption(
-                        f"{icon} **{comp_name}** (`{comp['backend']}`): {comp['details']}"
+                        f"{badge} **{comp_name}** (`{comp['backend']}`): {comp['details']}"
                     )
             else:
                 st.error(f"Backend unreachable at `{API_BASE_URL}`.")
@@ -1078,9 +1074,8 @@ def main() -> None:
     st.title("RouteWise AI")
     st.caption(
         "Maritime Dairy Cold-Chain Risk Assistant — Note: All sea-freight dairy shipments "
-        "(milk, cheese, yoghurt, butter), compliance SOPs, and weather/advisory feeds in this "
-        "local environment are fictional sample data and must not be treated as real regulatory "
-        "or legal advice."
+        "(milk, cheese, yoghurt, butter), compliance SOPs, and default weather/advisory feeds "
+        "are fictional sample data and must not be treated as real regulatory or legal advice."
     )
 
     if not dev_mode:

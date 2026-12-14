@@ -43,7 +43,7 @@
 | NAT Gateway (1 AZ) | 1 gateway + light traffic | ~\$33–\$40 / mo |
 | Amazon RDS PostgreSQL 16 | 1 × `db.t4g.micro`, 20 GB gp3, Single-AZ | ~\$14–\$18 / mo |
 | Amazon ElastiCache Redis | 1 × `cache.t4g.micro` | ~\$12–\$15 / mo |
-| ECR + Secrets Manager + CloudWatch | Light prototype traffic | ~\$5–\$10 / mo |
+| ECR + Secrets Manager + CloudWatch | Baseline low-volume traffic | ~\$5–\$10 / mo |
 | **Estimated Total (24/7 Dev)** | | **~\$200–\$220 / month** |
 
 *Cost-saving alternative:* For a lower-cost small deployment (~$45–$75/mo), replace EKS + NAT Gateway with **AWS App Runner / ECS Fargate** in public subnets with a managed RDS `db.t4g.micro` and optional free-tier external LLM APIs.

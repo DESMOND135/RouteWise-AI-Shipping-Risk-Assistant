@@ -18,8 +18,11 @@ ENV/
 *.key
 
 # Local demo credentials, rotating application logs & runtime state (NEVER commit!)
-logs/
+# Keep ONLY the sanitized logs/routewise.log.example file tracked so reviewers can inspect the format.
+logs/*
 *.log
+*.log.[0-9]*
+!logs/routewise.log.example
 local_credentials/
 .routewise_local/
 *.db

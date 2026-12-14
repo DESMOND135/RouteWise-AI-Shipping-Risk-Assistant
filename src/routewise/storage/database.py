@@ -129,6 +129,102 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
     expires_at TEXT NOT NULL,
     revoked_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS semantic_cache (
+    cache_key TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    embedding_json TEXT NOT NULL DEFAULT '[]',
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    shipment_ids TEXT NOT NULL DEFAULT '[]',
+    document_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_at_epoch REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_lookup
+    ON semantic_cache (tenant_id, user_id, expires_at_epoch);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_expires
+    ON semantic_cache (expires_at_epoch);
+
+CREATE TABLE IF NOT EXISTS compliance_document_versions (
+    document_name TEXT PRIMARY KEY,
+    content_sha256 TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_shipments_cache_inv_del
+AFTER DELETE ON shipments
+FOR EACH ROW
+BEGIN
+    DELETE FROM semantic_cache
+    WHERE tenant_id = OLD.tenant_id
+      AND EXISTS (
+          SELECT 1 FROM json_each(semantic_cache.shipment_ids)
+          WHERE value IN (UPPER(OLD.shipment_id), '__ALL_SHIPMENTS__')
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_shipments_cache_inv_ins
+AFTER INSERT ON shipments
+FOR EACH ROW
+BEGIN
+    DELETE FROM semantic_cache
+    WHERE tenant_id = NEW.tenant_id
+      AND EXISTS (
+          SELECT 1 FROM json_each(semantic_cache.shipment_ids)
+          WHERE value IN (UPPER(NEW.shipment_id), '__ALL_SHIPMENTS__')
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_shipments_cache_inv_upd
+AFTER UPDATE ON shipments
+FOR EACH ROW
+WHEN (
+    OLD.tenant_id IS NOT NEW.tenant_id
+    OR OLD.owner_user_id IS NOT NEW.owner_user_id
+    OR OLD.product_type IS NOT NEW.product_type
+    OR OLD.quantity IS NOT NEW.quantity
+    OR OLD.origin_port IS NOT NEW.origin_port
+    OR OLD.origin_country IS NOT NEW.origin_country
+    OR OLD.destination_port IS NOT NEW.destination_port
+    OR OLD.destination_country IS NOT NEW.destination_country
+    OR OLD.carrier IS NOT NEW.carrier
+    OR OLD.vessel_name IS NOT NEW.vessel_name
+    OR OLD.status IS NOT NEW.status
+    OR OLD.eta_utc IS NOT NEW.eta_utc
+    OR OLD.cargo_description IS NOT NEW.cargo_description
+    OR OLD.required_temp_c IS NOT NEW.required_temp_c
+    OR OLD.current_temp_c IS NOT NEW.current_temp_c
+    OR OLD.cold_chain_status IS NOT NEW.cold_chain_status
+    OR OLD.hs_code IS NOT NEW.hs_code
+    OR OLD.incoterms IS NOT NEW.incoterms
+    OR OLD.cargo_value_usd IS NOT NEW.cargo_value_usd
+    OR OLD.is_hazmat IS NOT NEW.is_hazmat
+    OR OLD.hazmat_class IS NOT NEW.hazmat_class
+    OR OLD.customs_status IS NOT NEW.customs_status
+    OR OLD.risk_notes IS NOT NEW.risk_notes
+)
+BEGIN
+    DELETE FROM semantic_cache
+    WHERE (
+        tenant_id = OLD.tenant_id
+        AND EXISTS (
+            SELECT 1 FROM json_each(semantic_cache.shipment_ids)
+            WHERE value IN (UPPER(OLD.shipment_id), '__ALL_SHIPMENTS__')
+        )
+    )
+    OR (
+        tenant_id = NEW.tenant_id
+        AND EXISTS (
+            SELECT 1 FROM json_each(semantic_cache.shipment_ids)
+            WHERE value IN (UPPER(NEW.shipment_id), '__ALL_SHIPMENTS__')
+        )
+    );
+END;
 """
 
 POSTGRES_SCHEMA_SQL = """
@@ -228,6 +324,96 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS semantic_cache (
+    cache_key TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL DEFAULT '',
+    payload_json JSONB NOT NULL,
+    embedding_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    shipment_ids TEXT[] NOT NULL DEFAULT '{}',
+    document_ids TEXT[] NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_lookup
+    ON semantic_cache (tenant_id, user_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_expires
+    ON semantic_cache (expires_at);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_shipment_ids
+    ON semantic_cache USING gin (shipment_ids);
+CREATE INDEX IF NOT EXISTS idx_semantic_cache_document_ids
+    ON semantic_cache USING gin (document_ids);
+
+CREATE TABLE IF NOT EXISTS compliance_document_versions (
+    document_name TEXT PRIMARY KEY,
+    content_sha256 TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE OR REPLACE FUNCTION fn_invalidate_semantic_cache_on_shipment_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF (TG_OP = 'DELETE') THEN
+        DELETE FROM semantic_cache
+        WHERE tenant_id = OLD.tenant_id
+          AND (UPPER(OLD.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids));
+        RETURN OLD;
+    ELSIF (TG_OP = 'UPDATE') THEN
+        IF (
+            OLD.tenant_id IS DISTINCT FROM NEW.tenant_id
+            OR OLD.owner_user_id IS DISTINCT FROM NEW.owner_user_id
+            OR OLD.product_type IS DISTINCT FROM NEW.product_type
+            OR OLD.quantity IS DISTINCT FROM NEW.quantity
+            OR OLD.origin_port IS DISTINCT FROM NEW.origin_port
+            OR OLD.origin_country IS DISTINCT FROM NEW.origin_country
+            OR OLD.destination_port IS DISTINCT FROM NEW.destination_port
+            OR OLD.destination_country IS DISTINCT FROM NEW.destination_country
+            OR OLD.carrier IS DISTINCT FROM NEW.carrier
+            OR OLD.vessel_name IS DISTINCT FROM NEW.vessel_name
+            OR OLD.status IS DISTINCT FROM NEW.status
+            OR OLD.eta_utc IS DISTINCT FROM NEW.eta_utc
+            OR OLD.cargo_description IS DISTINCT FROM NEW.cargo_description
+            OR OLD.required_temp_c IS DISTINCT FROM NEW.required_temp_c
+            OR OLD.current_temp_c IS DISTINCT FROM NEW.current_temp_c
+            OR OLD.cold_chain_status IS DISTINCT FROM NEW.cold_chain_status
+            OR OLD.hs_code IS DISTINCT FROM NEW.hs_code
+            OR OLD.incoterms IS DISTINCT FROM NEW.incoterms
+            OR OLD.cargo_value_usd IS DISTINCT FROM NEW.cargo_value_usd
+            OR OLD.is_hazmat IS DISTINCT FROM NEW.is_hazmat
+            OR OLD.hazmat_class IS DISTINCT FROM NEW.hazmat_class
+            OR OLD.customs_status IS DISTINCT FROM NEW.customs_status
+            OR OLD.risk_notes IS DISTINCT FROM NEW.risk_notes
+        ) THEN
+            DELETE FROM semantic_cache
+            WHERE (
+                tenant_id = OLD.tenant_id
+                AND (UPPER(OLD.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids))
+            )
+            OR (
+                tenant_id = NEW.tenant_id
+                AND (UPPER(NEW.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids))
+            );
+        END IF;
+        RETURN NEW;
+    ELSIF (TG_OP = 'INSERT') THEN
+        DELETE FROM semantic_cache
+        WHERE tenant_id = NEW.tenant_id
+          AND (UPPER(NEW.shipment_id) = ANY(shipment_ids) OR '__ALL_SHIPMENTS__' = ANY(shipment_ids));
+        RETURN NEW;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_shipments_invalidate_semantic_cache ON shipments;
+CREATE TRIGGER trg_shipments_invalidate_semantic_cache
+AFTER INSERT OR UPDATE OR DELETE ON shipments
+FOR EACH ROW
+EXECUTE FUNCTION fn_invalidate_semantic_cache_on_shipment_change();
 """
 
 
@@ -238,6 +424,8 @@ class DatabaseManager:
         self.settings = settings
         self.backend = settings.storage_backend
         self.sqlite_path: Path = settings.resolved_sqlite_path()
+        self.pgvector_enabled: bool = False
+        self.pgvector_version: str | None = None
         if self.backend == "sqlite":
             self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -306,8 +494,38 @@ class DatabaseManager:
                     cur.execute(
                         "ALTER TABLE hitl_review_queue ADD COLUMN IF NOT EXISTS decided_at TEXT NOT NULL DEFAULT ''"
                     )
+                    # Attempt to enable pgvector for native HNSW cosine similarity search on Neon / pgvector hosts
+                    cur.execute("SAVEPOINT rw_pgvector_setup")
+                    try:
+                        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                        cur.execute(
+                            "ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS embedding vector(384)"
+                        )
+                        cur.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_semantic_cache_embedding_hnsw "
+                            "ON semantic_cache USING hnsw (embedding vector_cosine_ops)"
+                        )
+                        cur.execute(
+                            "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+                        )
+                        ext_row = cur.fetchone()
+                        self.pgvector_enabled = bool(ext_row)
+                        self.pgvector_version = ext_row["extversion"] if ext_row else None
+                        cur.execute("RELEASE SAVEPOINT rw_pgvector_setup")
+                    except Exception as exc:
+                        cur.execute("ROLLBACK TO SAVEPOINT rw_pgvector_setup")
+                        self.pgvector_enabled = False
+                        self.pgvector_version = None
+                        logger.info(
+                            "pgvector extension unavailable (%s); semantic_cache will use JSONB vector cosine mode.",
+                            type(exc).__name__,
+                        )
                 conn.commit()
-            logger.info("Initialized/verified PostgreSQL schema.")
+            logger.info(
+                "Initialized/verified PostgreSQL schema (pgvector=%s, version=%s).",
+                self.pgvector_enabled,
+                self.pgvector_version or "n/a",
+            )
 
     @contextmanager
     def write_connection(self) -> Iterator[Any]:
@@ -316,7 +534,11 @@ class DatabaseManager:
             import psycopg
             from psycopg.rows import dict_row
 
-            conn = psycopg.connect(self.settings.database_url, row_factory=dict_row)
+            conn = psycopg.connect(
+                self.settings.database_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+            )
             try:
                 yield conn
             finally:
@@ -344,7 +566,11 @@ class DatabaseManager:
                 "localhost" in ro_url and "localhost" in self.settings.database_url
             )
             target_url = ro_url if use_ro_role else self.settings.database_url
-            conn = psycopg.connect(target_url, row_factory=dict_row)
+            conn = psycopg.connect(
+                target_url,
+                row_factory=dict_row,
+                connect_timeout=10,
+            )
             try:
                 conn.read_only = True
                 yield conn

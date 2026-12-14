@@ -14,7 +14,10 @@ from routewise.observability.logging_config import configure_logging, get_logger
 from routewise.observability.metrics import GrafanaCloudMetricsPusher
 from routewise.observability.tracing import configure_langsmith
 from routewise.rag.embeddings import BaseEmbedder, build_embedder
-from routewise.rag.ingestion import ingest_compliance_documents
+from routewise.rag.ingestion import (
+    ingest_compliance_documents,
+    sync_compliance_document_versions,
+)
 from routewise.rag.retriever import ComplianceRetriever
 from routewise.rag.vector_store import DocumentStore, build_document_store
 from routewise.storage.conversation_repo import ConversationRepository
@@ -71,22 +74,41 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
 
     embedder = build_embedder(cfg)
     doc_store = build_document_store(cfg)
+    semantic_cache = SemanticCache(embedder=embedder, settings=cfg, db=db)
 
-    # Auto-ingest fictional compliance PDFs on first local run if index is empty
-    if auto_bootstrap and doc_store.count() == 0:
-        if not list(cfg.compliance_docs_dir.glob("*.pdf")):
-            try:
-                from scripts.generate_sample_docs import generate_all_sample_docs
+    # Auto-ingest fictional compliance PDFs on first run, or re-ingest & invalidate
+    # cached compliance answers whenever PDF SHA-256 digests change on disk.
+    if auto_bootstrap:
+        if doc_store.count() == 0:
+            if not list(cfg.compliance_docs_dir.glob("*.pdf")):
+                try:
+                    from scripts.generate_sample_docs import generate_all_sample_docs
 
-                generate_all_sample_docs(cfg.compliance_docs_dir)
-            except Exception as exc:
-                logger.warning("Could not auto-generate sample PDFs: %s", exc)
-        if list(cfg.compliance_docs_dir.glob("*.pdf")):
-            logger.info("Bootstrapping empty vector store with fictional compliance PDFs...")
-            ingest_compliance_documents(cfg.compliance_docs_dir, embedder, doc_store, cfg)
+                    generate_all_sample_docs(cfg.compliance_docs_dir)
+                except Exception as exc:
+                    logger.warning("Could not auto-generate sample PDFs: %s", exc)
+            if list(cfg.compliance_docs_dir.glob("*.pdf")):
+                logger.info("Bootstrapping empty vector store with fictional compliance PDFs...")
+                ingest_compliance_documents(
+                    cfg.compliance_docs_dir,
+                    embedder,
+                    doc_store,
+                    cfg,
+                    db=db,
+                    semantic_cache=semantic_cache,
+                )
+        elif list(cfg.compliance_docs_dir.glob("*.pdf")):
+            changed_docs, _ = sync_compliance_document_versions(
+                cfg.compliance_docs_dir, db, semantic_cache
+            )
+            if changed_docs:
+                logger.info(
+                    "Re-indexing vector store after compliance PDF updates (%s)...",
+                    changed_docs,
+                )
+                ingest_compliance_documents(cfg.compliance_docs_dir, embedder, doc_store, cfg)
 
     retriever = ComplianceRetriever(embedder=embedder, store=doc_store, settings=cfg)
-    semantic_cache = SemanticCache(embedder=embedder, settings=cfg)
     hitl_queue = HitlReviewQueue(db=db, settings=cfg)
     auth_service = LocalAuthService(db=db, settings=cfg)
     auth_service.ensure_local_dev_users()
