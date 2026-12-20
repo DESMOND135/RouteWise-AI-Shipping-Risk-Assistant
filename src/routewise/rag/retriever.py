@@ -115,16 +115,24 @@ class ComplianceRetriever:
         hits.sort(key=lambda x: x.rerank_score, reverse=True)
         return hits, "lightweight_lexical_code_reranker"
 
-    def retrieve(self, query: str, top_k: int | None = None) -> RetrievalResult:
+    def retrieve(
+        self,
+        query: str,
+        top_k: int | None = None,
+        metadata_filter: dict[str, object] | None = None,
+    ) -> RetrievalResult:
         k = top_k or self.settings.rag_top_k
         try:
             q_vec = self.embedder.embed_query(query)
-            candidates = self.store.hybrid_search(
-                query_text=query,
-                query_vector=q_vec,
-                top_k=max(k * 2, 6),
-                alpha=self.settings.rag_hybrid_alpha,
-            )
+            search_kwargs: dict[str, object] = {
+                "query_text": query,
+                "query_vector": q_vec,
+                "top_k": max(k * 2, 6),
+                "alpha": self.settings.rag_hybrid_alpha,
+            }
+            if metadata_filter:
+                search_kwargs["metadata_filter"] = metadata_filter
+            candidates = self.store.hybrid_search(**search_kwargs)
         except Exception as exc:
             logger.error(
                 "Vector store retrieval failed (%s); returning empty result for human review.",

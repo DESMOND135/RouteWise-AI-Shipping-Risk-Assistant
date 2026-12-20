@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     cors_allow_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
     cors_allow_origin_regex: str = r"^https://.*\.streamlit\.app$"
 
-    # Storage: sqlite (zero-Docker quickstart) or postgresql (Docker Compose)
+    # Storage: sqlite (zero-Docker quickstart) or postgresql (Neon / Docker Compose)
     storage_backend: Literal["sqlite", "postgresql"] = "sqlite"
     sqlite_db_path: str = ".routewise_local/routewise.db"
     database_url: str = (
@@ -56,13 +56,15 @@ class Settings(BaseSettings):
     shipment_readonly_database_url: str = (
         "postgresql://routewise_readonly:change_me_local_ro_pw@localhost:5432/routewise"
     )
+    # SQLAlchemy connection pooling (used when STORAGE_BACKEND=postgresql)
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=5, ge=0, le=50)
+    db_pool_timeout_seconds: int = Field(default=15, ge=1, le=60)
+    db_pool_recycle_seconds: int = Field(default=300, ge=30, le=3600)
 
-    # Vector store & RAG
-    vector_store_backend: Literal["local", "weaviate"] = "local"
+    # Vector store & RAG ("database" uses PostgreSQL pgvector + tsvector / SQLite; "local" uses JSON)
+    vector_store_backend: Literal["database", "postgresql", "local"] = "database"
     local_vector_index_path: str = ".routewise_local/vector_index.json"
-    weaviate_host: str = "localhost"
-    weaviate_http_port: int = 8080
-    weaviate_grpc_port: int = 50051
 
     embedding_provider: Literal["hashing", "sentence_transformers", "ollama"] = "hashing"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
@@ -98,10 +100,34 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_enable_native_tool_calling: bool = True
+    # Optional LLM fallback models (comma-separated, tried in order on provider errors)
+    llm_fallback_models: str = ""
+    # Provider-aware sliding-window request and token throttling (0 = disabled)
+    llm_rate_limit_rpm: int = Field(default=30, ge=0, le=10000)
+    llm_rate_limit_tpm: int = Field(default=20000, ge=0, le=10_000_000)
 
-    # Orchestrator limits
+    # Orchestrator execution budget, retries, circuit breaker, and durable checkpoints
     max_agent_steps: int = Field(default=5, ge=1, le=12)
+    max_tool_calls: int = Field(default=5, ge=1, le=15)
+    max_tool_retries: int = Field(default=2, ge=0, le=5)
+    retry_base_delay_seconds: float = Field(default=0.2, ge=0.01, le=5.0)
+    retry_max_delay_seconds: float = Field(default=2.0, ge=0.05, le=15.0)
     tool_timeout_seconds: float = Field(default=8.0, ge=0.5, le=60.0)
+    max_request_time_seconds: float = Field(default=45.0, ge=2.0, le=300.0)
+    max_request_tokens: int = Field(default=4000, ge=256, le=64000)
+    max_request_cost_usd: float = Field(default=0.05, ge=0.001, le=10.0)
+    circuit_breaker_failure_threshold: int = Field(default=3, ge=1, le=20)
+    circuit_breaker_cooldown_seconds: float = Field(default=30.0, ge=0.5, le=600.0)
+    durable_checkpoints_enabled: bool = True
+
+    # Traffic management: concurrency control, bounded queue, backpressure, load shedding
+    traffic_control_enabled: bool = True
+    traffic_max_concurrent_requests: int = Field(default=16, ge=1, le=500)
+    traffic_max_queue_size: int = Field(default=32, ge=0, le=1000)
+    traffic_max_queue_wait_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+    traffic_distributed_pg_locks_enabled: bool = False
+    traffic_distributed_max_slots: int = Field(default=32, ge=1, le=500)
+    semantic_cache_singleflight_timeout_seconds: float = Field(default=10.0, ge=0.5, le=60.0)
 
     # External tools (mock by default)
     weather_provider: Literal["mock", "mcp", "open_meteo", "openweathermap"] = "mock"

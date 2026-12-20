@@ -156,6 +156,20 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS compliance_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    document_name TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    embedding_json TEXT NOT NULL DEFAULT '[]',
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_doc_page
+    ON compliance_chunks (document_name, page_number);
+
 CREATE TABLE IF NOT EXISTS application_logs (
     log_id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_time TEXT NOT NULL,
@@ -376,6 +390,23 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS compliance_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    document_name TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    embedding_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    text_search TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_doc_page
+    ON compliance_chunks (document_name, page_number);
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_fts
+    ON compliance_chunks USING gin (text_search);
+
 CREATE TABLE IF NOT EXISTS application_logs (
     log_id BIGSERIAL PRIMARY KEY,
     event_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -462,7 +493,7 @@ EXECUTE FUNCTION fn_invalidate_semantic_cache_on_shipment_change();
 
 
 class DatabaseManager:
-    """Thin abstraction over psycopg (PostgreSQL) and sqlite3 (local fallback)."""
+    """Pooled PostgreSQL (SQLAlchemy + psycopg) and SQLite database manager."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -470,8 +501,77 @@ class DatabaseManager:
         self.sqlite_path: Path = settings.resolved_sqlite_path()
         self.pgvector_enabled: bool = False
         self.pgvector_version: str | None = None
+        self._write_engine: Any | None = None
+        self._readonly_engine: Any | None = None
         if self.backend == "sqlite":
             self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        elif self.backend == "postgresql":
+            self._init_sqlalchemy_pools()
+
+    @staticmethod
+    def _to_sqlalchemy_psycopg_url(raw_url: str) -> str:
+        url = (raw_url or "").strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg://" + url[len("postgres://") :]
+        if url.startswith("postgresql://") and "+psycopg" not in url:
+            return "postgresql+psycopg://" + url[len("postgresql://") :]
+        return url
+
+    def _init_sqlalchemy_pools(self) -> None:
+        """Create pooled SQLAlchemy engines for read-write and read-only PostgreSQL access."""
+        try:
+            from sqlalchemy import create_engine
+
+            write_url = self._to_sqlalchemy_psycopg_url(self.settings.database_url)
+            self._write_engine = create_engine(
+                write_url,
+                pool_size=int(self.settings.db_pool_size),
+                max_overflow=int(self.settings.db_max_overflow),
+                pool_timeout=int(self.settings.db_pool_timeout_seconds),
+                pool_recycle=int(self.settings.db_pool_recycle_seconds),
+                pool_pre_ping=True,
+                connect_args={"connect_timeout": 10},
+            )
+
+            ro_raw = (self.settings.shipment_readonly_database_url or "").strip()
+            use_ro_role = bool(ro_raw and "change_me_local_ro_pw" not in ro_raw) or (
+                "localhost" in ro_raw and "localhost" in self.settings.database_url
+            )
+            ro_target = ro_raw if use_ro_role else self.settings.database_url
+            ro_url = self._to_sqlalchemy_psycopg_url(ro_target)
+            self._readonly_engine = create_engine(
+                ro_url,
+                pool_size=max(2, int(self.settings.db_pool_size)),
+                max_overflow=int(self.settings.db_max_overflow),
+                pool_timeout=int(self.settings.db_pool_timeout_seconds),
+                pool_recycle=int(self.settings.db_pool_recycle_seconds),
+                pool_pre_ping=True,
+                connect_args={"connect_timeout": 10},
+            )
+        except Exception as exc:
+            logger.warning(
+                "SQLAlchemy pool initialization skipped (%s); using direct psycopg connections.",
+                type(exc).__name__,
+            )
+            self._write_engine = None
+            self._readonly_engine = None
+
+    def dispose(self) -> None:
+        """Dispose pooled SQLAlchemy connections cleanly on application shutdown."""
+        for eng in (self._write_engine, self._readonly_engine):
+            if eng is not None:
+                try:
+                    eng.dispose()
+                except Exception:
+                    pass
+
+    def pool_status(self) -> str:
+        if self._write_engine is None:
+            return "direct" if self.backend == "postgresql" else "sqlite_file"
+        try:
+            return f"sqlalchemy_pool({self._write_engine.pool.status()})"
+        except Exception:
+            return "sqlalchemy_pool"
 
     @property
     def placeholder(self) -> str:
@@ -550,6 +650,13 @@ class DatabaseManager:
                             "ON semantic_cache USING hnsw (embedding vector_cosine_ops)"
                         )
                         cur.execute(
+                            "ALTER TABLE compliance_chunks ADD COLUMN IF NOT EXISTS embedding vector(384)"
+                        )
+                        cur.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_compliance_chunks_embedding_hnsw "
+                            "ON compliance_chunks USING hnsw (embedding vector_cosine_ops)"
+                        )
+                        cur.execute(
                             "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
                         )
                         ext_row = cur.fetchone()
@@ -573,10 +680,27 @@ class DatabaseManager:
 
     @contextmanager
     def write_connection(self, connect_timeout: int = 10) -> Iterator[Any]:
-        """Read-write connection for conversations, agent state, HITL queue, logs, and data seeding."""
+        """Read-write pooled connection for conversations, agent state, cache, RAG, HITL, and logs."""
         if self.backend == "postgresql":
             import psycopg
             from psycopg.rows import dict_row
+
+            # Fast-fail background callers (connect_timeout <= 3) bypass the shared pool
+            # so transient outages cannot starve user request connections.
+            if self._write_engine is not None and int(connect_timeout) > 3:
+                pooled = self._write_engine.raw_connection()
+                try:
+                    pooled.driver_connection.row_factory = dict_row
+                    yield pooled
+                except Exception:
+                    try:
+                        pooled.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    pooled.close()
+                return
 
             conn = psycopg.connect(
                 self.settings.database_url,
@@ -602,14 +726,27 @@ class DatabaseManager:
 
     @contextmanager
     def readonly_shipment_connection(self) -> Iterator[Any]:
-        """Database-enforced READ-ONLY connection exclusively for the Shipment Tool."""
+        """Database-enforced READ-ONLY pooled connection exclusively for the Shipment Tool."""
         if self.backend == "postgresql":
             import psycopg
             from psycopg.rows import dict_row
 
+            if self._readonly_engine is not None:
+                pooled = self._readonly_engine.raw_connection()
+                try:
+                    driver_conn = pooled.driver_connection
+                    driver_conn.row_factory = dict_row
+                    driver_conn.read_only = True
+                    yield pooled
+                finally:
+                    try:
+                        pooled.rollback()
+                    except Exception:
+                        pass
+                    pooled.close()
+                return
+
             ro_url = (self.settings.shipment_readonly_database_url or "").strip()
-            # On managed single-role Postgres free tiers (e.g., Neon), SHIPMENT_READONLY_DATABASE_URL
-            # may be left empty or equal to DATABASE_URL; enforce read-only at the session/transaction level.
             use_ro_role = bool(ro_url and "change_me_local_ro_pw" not in ro_url) or (
                 "localhost" in ro_url and "localhost" in self.settings.database_url
             )
@@ -668,6 +805,6 @@ class DatabaseManager:
             with self.readonly_shipment_connection() as conn:
                 row = self.execute_fetchone(conn, "SELECT COUNT(*) AS cnt FROM shipments")
                 count = row["cnt"] if row else 0
-            return True, f"Connected ({self.backend}), shipments_loaded={count}"
+            return True, f"Connected ({self.backend}, {self.pool_status()}), shipments_loaded={count}"
         except Exception as exc:
             return False, f"Unavailable ({self.backend}): {type(exc).__name__}"

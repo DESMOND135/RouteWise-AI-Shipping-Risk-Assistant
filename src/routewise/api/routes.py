@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from routewise import __version__
 from routewise.api.dependencies import AppContainer, build_container
+from routewise.api.traffic import LoadShedError
 from routewise.auth.local_auth import (
     AuthSession,
     InvalidCredentialsError,
@@ -42,6 +43,7 @@ from routewise.hitl.review_queue import ReviewAlreadyDecidedError, ReviewAuthori
 from routewise.observability.logging_config import get_logger, scrub_text
 from routewise.observability.metrics import (
     record_http_request,
+    record_load_shed,
     render_prometheus_text,
 )
 from routewise.schemas import (
@@ -89,6 +91,8 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         finally:
             container.metrics_pusher.stop()
             container.event_logger.stop()
+            container.checkpointer.close()
+            container.db.dispose()
 
     app = FastAPI(
         title="RouteWise AI — Maritime Dairy Cold-Chain Shipping Risk Assistant",
@@ -249,6 +253,31 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         except Exception:
             pass
         return JSONResponse(status_code=401, content={"detail": safe_detail})
+
+    @app.exception_handler(LoadShedError)
+    async def load_shed_handler(request: Request, exc: LoadShedError):
+        record_load_shed(exc.reason)
+        req_id = _request_id(request)
+        try:
+            _container(request).event_logger.record(
+                event_category="api",
+                event_type="traffic_load_shed",
+                severity="WARNING",
+                request_id=req_id,
+                message=f"Traffic control shed request on {_route_template(request)} ({exc.reason}).",
+                details={
+                    "route": _route_template(request),
+                    "reason": exc.reason,
+                    "http_status": 503,
+                },
+            )
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            content={"detail": str(exc)},
+        )
 
     @app.exception_handler(ConversationAccessError)
     async def conversation_access_error_handler(request: Request, exc: ConversationAccessError):
@@ -450,6 +479,29 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
                 backend=c.db.backend,
                 details=c.event_logger.health_summary()[1],
             ),
+            "checkpointer": ComponentHealth(
+                status=(
+                    "disabled"
+                    if not c.settings.durable_checkpoints_enabled
+                    else ("ok" if c.checkpointer.health_check()[0] else "degraded")
+                ),
+                backend=c.checkpointer.backend_name,
+                details=c.checkpointer.health_check()[1],
+            ),
+            "traffic_control": ComponentHealth(
+                status="ok" if c.traffic_controller.enabled else "disabled",
+                backend=(
+                    "local+pg_advisory"
+                    if c.traffic_controller.distributed_enabled
+                    else "local_semaphore"
+                ),
+                details=(
+                    f"max_concurrent={c.traffic_controller.max_concurrent}, "
+                    f"max_queue={c.traffic_controller.max_queue_size}, "
+                    f"in_flight={c.traffic_controller.snapshot().in_flight}, "
+                    f"shed={c.traffic_controller.snapshot().shed_total}"
+                ),
+            ),
         }
         overall = "ok" if (db_ok and vs_ok and cache_ok and llm_ok) else "degraded"
         return HealthResponse(
@@ -508,7 +560,8 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         c = _container(request)
         t_id, u_id = _require_verified_session(request, payload.tenant_id, payload.user_id)
         bound_payload = payload.model_copy(update={"tenant_id": t_id, "user_id": u_id})
-        resp = await asyncio.to_thread(c.orchestrator.run, bound_payload)
+        async with c.traffic_controller.admit("/api/v1/chat"):
+            resp = await asyncio.to_thread(c.orchestrator.run, bound_payload)
         c.metrics_pusher.nudge()
         return resp
 
@@ -522,68 +575,82 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         bound_payload = payload.model_copy(update={"tenant_id": t_id, "user_id": u_id})
 
         async def event_generator() -> AsyncIterator[str]:
-            loop = asyncio.get_running_loop()
-            queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+            async with c.traffic_controller.admit("/api/v1/chat/stream"):
+                loop = asyncio.get_running_loop()
+                queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
 
-            def _producer() -> None:
-                try:
-                    for event_name, data in c.orchestrator.run_stream(bound_payload):
-                        loop.call_soon_threadsafe(queue.put_nowait, (event_name, data))
-                except ValueError as exc:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
-                except ConversationAccessError as exc:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
-                except Exception as exc:
-                    is_db_err = _is_database_exception(exc)
-                    msg = (
-                        "The database service is temporarily unavailable. Please try again shortly."
-                        if is_db_err
-                        else "Unable to complete request safely. Check server logs for details."
-                    )
-                    err_name = type(exc).__name__
-                    logger.error(
-                        "Streaming chat failed (%s)",
-                        err_name,
-                        extra={"event": "stream_error", "error_type": err_name},
-                    )
-                    c.event_logger.record(
-                        event_category="api",
-                        event_type="api_database_error" if is_db_err else "api_unhandled_error",
-                        severity="ERROR",
-                        request_id=_request_id(request),
-                        tenant_id=t_id,
-                        user_id=u_id,
-                        message=f"Streaming chat error ({err_name}) on /api/v1/chat/stream.",
-                        details={
-                            "route": "/api/v1/chat/stream",
-                            "http_status": 503 if is_db_err else 500,
-                            "error_type": err_name,
-                        },
-                    )
-                    loop.call_soon_threadsafe(
-                        queue.put_nowait,
-                        ("error", {"detail": msg}),
-                    )
-                finally:
-                    c.metrics_pusher.nudge()
-                    loop.call_soon_threadsafe(queue.put_nowait, None)
-
-            producer_task = asyncio.create_task(asyncio.to_thread(_producer))
-            try:
-                while True:
+                def _producer() -> None:
                     try:
-                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    except asyncio.TimeoutError:
-                        # Periodic SSE comment prevents free-tier reverse proxies (e.g. Render)
-                        # from closing idle streaming connections during slower model calls.
-                        yield ": keep-alive\n\n"
-                        continue
-                    if item is None:
-                        break
-                    event_name, data = item
-                    yield _sse_event(event_name, data)
-            finally:
-                await producer_task
+                        for event_name, data in c.orchestrator.run_stream(bound_payload):
+                            loop.call_soon_threadsafe(queue.put_nowait, (event_name, data))
+                    except ValueError as exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
+                    except ConversationAccessError as exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("error", {"detail": str(exc)}))
+                    except Exception as exc:
+                        is_db_err = _is_database_exception(exc)
+                        msg = (
+                            "The database service is temporarily unavailable. Please try again shortly."
+                            if is_db_err
+                            else "Unable to complete request safely. Check server logs for details."
+                        )
+                        err_name = type(exc).__name__
+                        logger.error(
+                            "Streaming chat failed (%s)",
+                            err_name,
+                            extra={"event": "stream_error", "error_type": err_name},
+                        )
+                        c.event_logger.record(
+                            event_category="api",
+                            event_type="api_database_error" if is_db_err else "api_unhandled_error",
+                            severity="ERROR",
+                            request_id=_request_id(request),
+                            tenant_id=t_id,
+                            user_id=u_id,
+                            message=f"Streaming chat error ({err_name}) on /api/v1/chat/stream.",
+                            details={
+                                "route": "/api/v1/chat/stream",
+                                "http_status": 503 if is_db_err else 500,
+                                "error_type": err_name,
+                            },
+                        )
+                        loop.call_soon_threadsafe(
+                            queue.put_nowait,
+                            ("error", {"detail": msg}),
+                        )
+                    finally:
+                        c.metrics_pusher.nudge()
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+                producer_task = asyncio.create_task(asyncio.to_thread(_producer))
+                try:
+                    while True:
+                        try:
+                            item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            # Periodic SSE comment prevents free-tier reverse proxies (e.g. Render)
+                            # from closing idle streaming connections during slower model calls.
+                            yield ": keep-alive\n\n"
+                            continue
+                        if item is None:
+                            break
+                        event_name, data = item
+                        yield _sse_event(event_name, data)
+                finally:
+                    await producer_task
+
+        # Admit check upfront before returning 200 StreamingResponse if queue is already saturated
+        snap = c.traffic_controller.snapshot()
+        if (
+            c.traffic_controller.enabled
+            and snap.in_flight >= snap.max_concurrent
+            and snap.waiting >= snap.max_queue_size
+        ):
+            raise LoadShedError(
+                reason="queue_full",
+                message="RouteWise AI is currently at capacity. Please retry your request in a few seconds.",
+                retry_after_seconds=2,
+            )
 
         return StreamingResponse(
             event_generator(),

@@ -1,0 +1,156 @@
+# ==============================================================================
+# RouteWise AI — Future AWS EKS Kubernetes Deployments & Services (NOT DEPLOYED)
+# ==============================================================================
+# Prepared for future AWS EKS deployment using images pushed to Amazon ECR.
+# Current live deployment continues running on Streamlit Cloud + Render + Neon.
+# Replace <ECR_REGISTRY> and <IMAGE_TAG> (immutable Git SHA) before applying.
+# ==============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: routewise
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: routewise-api
+  namespace: routewise
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: routewise-api
+  template:
+    metadata:
+      labels:
+        app: routewise-api
+    spec:
+      containers:
+        - name: api
+          image: <ECR_REGISTRY>/routewise-prod-api:<IMAGE_TAG>
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: APP_ENV
+              value: production
+            - name: STORAGE_BACKEND
+              value: postgresql
+            - name: VECTOR_STORE_BACKEND
+              value: database
+            - name: CACHE_BACKEND
+              value: database
+            - name: TRAFFIC_DISTRIBUTED_PG_LOCKS_ENABLED
+              value: "true"
+            - name: DURABLE_CHECKPOINTS_ENABLED
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: routewise-api-secrets # Synced from AWS Secrets Manager via External Secrets Operator
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 25
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: routewise-api
+  namespace: routewise
+spec:
+  selector:
+    app: routewise-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: routewise-ui
+  namespace: routewise
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: routewise-ui
+  template:
+    metadata:
+      labels:
+        app: routewise-ui
+    spec:
+      containers:
+        - name: ui
+          image: <ECR_REGISTRY>/routewise-prod-ui:<IMAGE_TAG>
+          ports:
+            - containerPort: 8501
+          env:
+            - name: API_BASE_URL
+              value: "http://routewise-api.routewise.svc.cluster.local"
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8501
+            initialDelaySeconds: 20
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: routewise-ui
+  namespace: routewise
+spec:
+  selector:
+    app: routewise-ui
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8501
+  type: ClusterIP

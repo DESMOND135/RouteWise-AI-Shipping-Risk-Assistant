@@ -1,33 +1,48 @@
 # ==============================================================================
-# Optional Local LiteLLM Proxy Configuration (Zero Paid API Keys Required)
+# Optional LiteLLM Gateway Configuration (Routing, Fallbacks, Retries, Limits)
 # ==============================================================================
-# NOTE: LiteLLM is OPTIONAL and is NOT running by default.
-# By default, RouteWise's Python `LLMGateway` calls Groq directly over HTTPS
-# (`https://api.groq.com/openai/v1`) or runs in offline `demo` mode.
-#
-# Option A (Hosted Groq Free Tier — NO Ollama model download needed):
-#   1. Pass your local GROQ_API_KEY into the container environment (never hardcode it here).
-#   2. Start with: docker compose --profile litellm up -d
-#   3. In `.env`, set:
-#        LLM_PROVIDER=litellm
-#        LLM_BASE_URL=http://localhost:4000/v1
-#        LLM_MODEL=routewise-groq-chat
-#
-# Option B (Local Ollama — requires pulling an Ollama model locally):
-#   Use model_name `routewise-local-ollama` below.
+# Usage:
+#   docker compose --profile litellm up -d
+#   In `.env`:
+#     LLM_PROVIDER=litellm
+#     LLM_BASE_URL=http://localhost:4000/v1
+#     LLM_MODEL=routewise-primary
 # ==============================================================================
 
 model_list:
-  - model_name: routewise-groq-chat
+  - model_name: routewise-primary
     litellm_params:
       model: groq/openai/gpt-oss-120b
       api_key: os.environ/GROQ_API_KEY
+      rpm: 30
+      tpm: 20000
+      timeout: 30
+
+  - model_name: routewise-fallback
+    litellm_params:
+      model: groq/llama-3.1-8b-instant
+      api_key: os.environ/GROQ_API_KEY
+      rpm: 30
+      tpm: 20000
+      timeout: 25
 
   - model_name: routewise-local-ollama
     litellm_params:
       model: ollama_chat/llama3.2:3b
       api_base: http://host.docker.internal:11434
+      timeout: 45
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  retry_after: 1
+  timeout: 30
+  allowed_fails: 3
+  cooldown_time: 30
+  fallbacks:
+    - routewise-primary: ["routewise-fallback", "routewise-local-ollama"]
 
 litellm_settings:
   drop_params: true
-  request_timeout: 45
+  request_timeout: 35
+  num_retries: 2

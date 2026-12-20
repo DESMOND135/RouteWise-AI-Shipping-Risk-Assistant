@@ -29,7 +29,7 @@ services:
       - key: DATABASE_URL
         sync: false # Paste Neon Free Tier PostgreSQL connection string (sslmode=require)
       - key: VECTOR_STORE_BACKEND
-        value: local
+        value: database # Unified Neon PostgreSQL pgvector + tsvector hybrid compliance retrieval
       - key: EMBEDDING_PROVIDER
         value: hashing
       - key: CACHE_BACKEND

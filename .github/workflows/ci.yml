@@ -17,7 +17,7 @@ jobs:
     env:
       APP_ENV: local
       STORAGE_BACKEND: sqlite
-      VECTOR_STORE_BACKEND: local
+      VECTOR_STORE_BACKEND: database
       CACHE_BACKEND: database
       LLM_PROVIDER: demo
       WEATHER_PROVIDER: mock
@@ -79,7 +79,9 @@ jobs:
           target: backend
           push: false
           load: true
-          tags: routewise-backend:ci
+          tags: |
+            routewise-backend:ci
+            routewise-backend:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -91,7 +93,9 @@ jobs:
           target: frontend
           push: false
           load: true
-          tags: routewise-frontend:ci
+          tags: |
+            routewise-frontend:ci
+            routewise-frontend:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

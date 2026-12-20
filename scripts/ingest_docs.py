@@ -39,7 +39,7 @@ def main() -> None:
     db.init_schema()
     embedder = build_embedder(settings)
     semantic_cache = SemanticCache(embedder=embedder, settings=settings, db=db)
-    store = build_document_store(settings)
+    store = build_document_store(settings, db=db)
     summary = ingest_compliance_documents(
         docs_dir=settings.compliance_docs_dir,
         embedder=embedder,

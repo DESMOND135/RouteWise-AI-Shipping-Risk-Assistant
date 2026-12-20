@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from routewise.agent.checkpointer import CheckpointerManager
 from routewise.agent.orchestrator import RouteWiseOrchestrator
+from routewise.agent.resilience import CircuitBreakerRegistry
+from routewise.api.traffic import TrafficController
 from routewise.auth.local_auth import LocalAuthService
 from routewise.cache.semantic_cache import SemanticCache
 from routewise.config import Settings, get_settings
@@ -49,6 +52,9 @@ class AppContainer:
     langsmith_enabled: bool
     metrics_pusher: GrafanaCloudMetricsPusher
     event_logger: ApplicationEventLogger
+    checkpointer: CheckpointerManager
+    circuit_breakers: CircuitBreakerRegistry
+    traffic_controller: TrafficController
 
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
@@ -76,8 +82,14 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
             shipment_repo.seed_from_json(cfg.sample_shipments_path)
 
     embedder = build_embedder(cfg)
-    doc_store = build_document_store(cfg)
+    doc_store = build_document_store(cfg, db=db)
     semantic_cache = SemanticCache(embedder=embedder, settings=cfg, db=db)
+    checkpointer = CheckpointerManager(cfg)
+    circuit_breakers = CircuitBreakerRegistry(
+        failure_threshold=cfg.circuit_breaker_failure_threshold,
+        cooldown_seconds=cfg.circuit_breaker_cooldown_seconds,
+    )
+    traffic_controller = TrafficController(cfg, db=db)
 
     # Auto-ingest fictional compliance PDFs on first run, or re-ingest & invalidate
     # cached compliance answers whenever PDF SHA-256 digests change on disk.
@@ -115,7 +127,10 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
     hitl_queue = HitlReviewQueue(db=db, settings=cfg, event_logger=event_logger)
     auth_service = LocalAuthService(db=db, settings=cfg, event_logger=event_logger)
     auth_service.ensure_local_dev_users()
-    llm_gateway = LLMGateway(settings=cfg)
+    llm_gateway = LLMGateway(
+        settings=cfg,
+        circuit_breaker=circuit_breakers.get("llm_gateway"),
+    )
 
     orchestrator = RouteWiseOrchestrator(
         settings=cfg,
@@ -128,6 +143,8 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         hitl_queue=hitl_queue,
         llm_gateway=llm_gateway,
         event_logger=event_logger,
+        checkpointer=checkpointer,
+        circuit_breakers=circuit_breakers,
     )
 
     metrics_pusher = GrafanaCloudMetricsPusher(cfg)
@@ -148,4 +165,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         langsmith_enabled=langsmith_enabled,
         metrics_pusher=metrics_pusher,
         event_logger=event_logger,
+        checkpointer=checkpointer,
+        circuit_breakers=circuit_breakers,
+        traffic_controller=traffic_controller,
     )

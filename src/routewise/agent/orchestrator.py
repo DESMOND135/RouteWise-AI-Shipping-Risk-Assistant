@@ -32,6 +32,14 @@ from typing import TYPE_CHECKING, Any, Iterator, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from routewise.agent.budget import ExecutionBudget
+from routewise.agent.checkpointer import CheckpointerManager
+from routewise.agent.resilience import (
+    CircuitBreakerRegistry,
+    CircuitOpenError,
+    execute_with_resilience,
+)
+from routewise.agent.tool_filter import filter_candidate_tools
 from routewise.cache.semantic_cache import (
     ALL_COMPLIANCE_DOCS_TAG,
     ALL_SHIPMENTS_TAG,
@@ -43,6 +51,7 @@ from routewise.llm.gateway import LLMGateway
 from routewise.observability.logging_config import get_logger
 from routewise.observability.metrics import (
     record_cache_event,
+    record_circuit_breaker_event,
     record_guardrail_block,
     record_tool_call,
 )
@@ -150,16 +159,20 @@ class OrchestratorState(TypedDict, total=False):
     weather_results: list[dict[str, Any]]
     web_results: list[dict[str, Any]]
 
-    # Synthesis & HITL
+    # Synthesis, HITL, durability & budget
     mode: str
     draft_answer: str
     final_answer: str
     citations: list[dict[str, Any]]
     hitl_summary: dict[str, Any]
     started_at: float
-    # True when an LLM is configured but failed (rate limit, timeout, outage) and
-    # the answer was assembled directly from tool results instead.
     llm_degraded: bool
+    budget_exhausted_reason: str | None
+    filtered_tools: list[str]
+    tool_filter_mode: str
+    hitl_recorded: bool
+    persisted: bool
+    checkpoint_thread_id: str
 
 
 class RouteWiseOrchestrator:
@@ -177,6 +190,8 @@ class RouteWiseOrchestrator:
         hitl_queue: HitlReviewQueue,
         llm_gateway: LLMGateway,
         event_logger: ApplicationEventLogger | None = None,
+        checkpointer: CheckpointerManager | None = None,
+        circuit_breakers: CircuitBreakerRegistry | None = None,
     ) -> None:
         self.settings = settings
         self.shipment_tool = shipment_tool
@@ -188,12 +203,37 @@ class RouteWiseOrchestrator:
         self.hitl_queue = hitl_queue
         self.llm_gateway = llm_gateway
         self.event_logger = event_logger
+        self.checkpointer = checkpointer
+        self.circuit_breakers = circuit_breakers or CircuitBreakerRegistry(
+            failure_threshold=settings.circuit_breaker_failure_threshold,
+            cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+        )
+        self._active_budgets: dict[str, ExecutionBudget] = {}
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rw-tool")
         self._graph = self._build_graph()
         self._prep_graph = self._build_prep_graph()
 
+    def _new_budget(self, request_id: str) -> ExecutionBudget:
+        b = ExecutionBudget(
+            max_agent_steps=self.settings.max_agent_steps,
+            max_tool_calls=self.settings.max_tool_calls,
+            max_tool_retries=self.settings.max_tool_retries,
+            max_wall_time_seconds=self.settings.max_request_time_seconds,
+            max_tokens=self.settings.max_request_tokens,
+            max_cost_usd=self.settings.max_request_cost_usd,
+        )
+        self._active_budgets[request_id] = b
+        return b
+
+    def _get_budget(self, state: OrchestratorState) -> ExecutionBudget:
+        rid = state.get("request_id") or "default"
+        b = self._active_budgets.get(rid)
+        if b is None:
+            b = self._new_budget(rid)
+        return b
+
     def _build_graph(self):
-        """Full non-streaming LangGraph StateGraph."""
+        """Full non-streaming LangGraph StateGraph (compiled with durable checkpointer when enabled)."""
         graph = StateGraph(OrchestratorState)
         graph.add_node("guardrail_in", self._node_guardrail_in)
         graph.add_node("cache_lookup", self._node_cache_lookup)
@@ -230,7 +270,8 @@ class RouteWiseOrchestrator:
         graph.add_edge("hitl_assess", "guardrail_out")
         graph.add_edge("guardrail_out", "persist_and_cache")
         graph.add_edge("persist_and_cache", END)
-        return graph.compile()
+        saver = self.checkpointer.saver if self.checkpointer is not None else None
+        return graph.compile(checkpointer=saver)
 
     def _build_prep_graph(self):
         """Pre-synthesis LangGraph subgraph used by `run_stream` before genuine token streaming."""
@@ -280,10 +321,13 @@ class RouteWiseOrchestrator:
         return "execute" if planned else "synthesize"
 
     def _route_after_tool_step(self, state: OrchestratorState) -> str:
+        if state.get("budget_exhausted_reason"):
+            return "done"
         idx = state.get("next_tool_index", 0)
         planned = state.get("planned_tools") or []
         steps = state.get("step_count", 0)
-        if idx < len(planned) and steps < self.settings.max_agent_steps:
+        max_steps = min(self.settings.max_agent_steps, self.settings.max_tool_calls)
+        if idx < len(planned) and steps < max_steps:
             return "more_tools"
         return "done"
 
@@ -587,18 +631,22 @@ class RouteWiseOrchestrator:
         prior_state = state.get("prior_agent_state") or {}
         known_shipments = list(prior_state.get("last_shipment_ids") or [])
         question = state["sanitized_question"]
+        budget = self._get_budget(state)
 
+        candidate_tools, filter_mode = filter_candidate_tools(question, prior_state)
         mode = self.llm_gateway.effective_mode
         plan: list[dict[str, Any]] | None = None
 
         # Fast-path pure greetings without wasting a tool-planning LLM call
-        if is_greeting_or_smalltalk(question):
+        if filter_mode == "greeting" or is_greeting_or_smalltalk(question):
             plan = []
         elif self.llm_gateway.is_llm_enabled:
             plan = self.llm_gateway.plan_tools_with_llm(
                 question=question,
                 conversation_summary=state.get("conversation_summary", ""),
                 known_shipment_ids=known_shipments,
+                allowed_tools=candidate_tools,
+                budget=budget,
             )
 
         # IMPORTANT: Only fall back when `plan is None` (planning error or demo mode).
@@ -608,14 +656,21 @@ class RouteWiseOrchestrator:
             if self.llm_gateway.is_llm_enabled:
                 mode = f"{mode}(router_fallback)"
 
+        max_calls = min(self.settings.max_agent_steps, self.settings.max_tool_calls)
+        plan = plan[:max_calls]
+
         logger.info(
-            "Planned %d tool step(s): %s",
+            "Planned %d tool step(s): %s (filter_mode=%s, candidates=%s)",
             len(plan),
             [p["tool"] for p in plan],
+            filter_mode,
+            candidate_tools,
             extra={"request_id": state["request_id"], "event": "plan_tools"},
         )
         return {
             "planned_tools": plan,
+            "filtered_tools": candidate_tools,
+            "tool_filter_mode": filter_mode,
             "next_tool_index": 0,
             "step_count": 0,
             "tool_traces": [],
@@ -626,16 +681,53 @@ class RouteWiseOrchestrator:
             "weather_results": [],
             "web_results": [],
             "mode": mode,
+            "budget_exhausted_reason": None,
         }
 
-    def _invoke_with_timeout(self, fn, *args, **kwargs):
+    def _invoke_with_timeout(
+        self,
+        fn,
+        *args,
+        timeout_seconds: float | None = None,
+        **kwargs,
+    ):
+        eff_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else float(self.settings.tool_timeout_seconds)
+        )
         future = self._executor.submit(fn, *args, **kwargs)
-        return future.result(timeout=self.settings.tool_timeout_seconds)
+        return future.result(timeout=max(0.05, eff_timeout))
 
     def _node_execute_tool_step(self, state: OrchestratorState) -> dict[str, Any]:
         planned = list(state.get("planned_tools") or [])
         idx = state.get("next_tool_index", 0)
         step_count = state.get("step_count", 0)
+        budget = self._get_budget(state)
+
+        can_run, budget_reason = budget.can_run_tool()
+        if not can_run:
+            logger.warning(
+                "Execution budget exhausted before tool step %d: %s",
+                idx,
+                budget_reason,
+                extra={"request_id": state["request_id"], "event": "budget_exhausted"},
+            )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="tool",
+                    event_type="budget_exhausted",
+                    severity="WARNING",
+                    request_id=state["request_id"],
+                    tenant_id=state["tenant_id"],
+                    user_id=state["user_id"],
+                    message=f"Execution budget exhausted ({budget_reason}); stopping further tool calls.",
+                    details={"reason": budget_reason, "steps_used": budget.steps_used},
+                )
+            return {
+                "next_tool_index": len(planned),
+                "budget_exhausted_reason": budget_reason,
+            }
 
         if idx >= len(planned) or step_count >= self.settings.max_agent_steps:
             return {"next_tool_index": len(planned)}
@@ -644,6 +736,8 @@ class RouteWiseOrchestrator:
         tool_name = spec["tool"]
         tool_args = dict(spec.get("args") or {})
         t0 = time.perf_counter()
+        budget.record_step()
+        budget.record_tool_call()
 
         traces = list(state.get("tool_traces") or [])
         errors = list(state.get("tool_errors") or [])
@@ -652,20 +746,68 @@ class RouteWiseOrchestrator:
         rag_result = state.get("rag_result")
         weather_results = list(state.get("weather_results") or [])
         web_results = list(state.get("web_results") or [])
+        breaker = self.circuit_breakers.get(tool_name)
+        eff_timeout = min(
+            float(self.settings.tool_timeout_seconds),
+            max(0.1, budget.remaining_wall_seconds),
+        )
+
+        def _run_tool_once():
+            if tool_name == "shipment_tool":
+                return self._invoke_with_timeout(
+                    self.shipment_tool.run,
+                    tenant_id=state["tenant_id"],
+                    shipment_id=tool_args.get("shipment_id"),
+                    status=tool_args.get("status"),
+                    port=tool_args.get("port"),
+                    product=tool_args.get("product"),
+                    cold_chain_alert_only=bool(tool_args.get("cold_chain_alert_only", False)),
+                    hazmat_only=bool(tool_args.get("hazmat_only", False)),
+                    timeout_seconds=eff_timeout,
+                )
+            if tool_name == "compliance_rag_tool":
+                query = str(tool_args.get("query") or state["sanitized_question"])
+                if shipments:
+                    s0 = shipments[0]
+                    query = (
+                        f"{query} {s0.get('product_type', '')} "
+                        f"{s0.get('cold_chain_status', '')} "
+                        f"{s0.get('hs_code', '')} {s0.get('customs_status', '')}"
+                    )
+                return self._invoke_with_timeout(
+                    self.compliance_tool.run,
+                    query=query,
+                    timeout_seconds=eff_timeout,
+                )
+            if tool_name == "weather_tool":
+                location = str(tool_args.get("location") or "Rotterdam")
+                return self._invoke_with_timeout(
+                    self.weather_tool.run,
+                    location=location,
+                    timeout_seconds=eff_timeout,
+                )
+            if tool_name == "web_search_tool":
+                query = str(tool_args.get("query") or state["sanitized_question"])
+                return self._invoke_with_timeout(
+                    self.web_search_tool.run,
+                    query=query,
+                    timeout_seconds=eff_timeout,
+                )
+            raise ValueError(f"Unknown tool: {tool_name}")
 
         try:
             with trace_span(f"tool:{tool_name}", run_type="tool", metadata={"args": tool_args}):
+                out = execute_with_resilience(
+                    _run_tool_once,
+                    service_name=tool_name,
+                    breaker=breaker,
+                    budget=budget,
+                    max_retries=self.settings.max_tool_retries,
+                    base_delay_seconds=self.settings.retry_base_delay_seconds,
+                    max_delay_seconds=self.settings.retry_max_delay_seconds,
+                )
+
                 if tool_name == "shipment_tool":
-                    out = self._invoke_with_timeout(
-                        self.shipment_tool.run,
-                        tenant_id=state["tenant_id"],
-                        shipment_id=tool_args.get("shipment_id"),
-                        status=tool_args.get("status"),
-                        port=tool_args.get("port"),
-                        product=tool_args.get("product"),
-                        cold_chain_alert_only=bool(tool_args.get("cold_chain_alert_only", False)),
-                        hazmat_only=bool(tool_args.get("hazmat_only", False)),
-                    )
                     shipments.extend(out.get("shipments", []))
                     for sid in out.get("shipment_ids", []):
                         if sid not in ref_ids:
@@ -723,34 +865,18 @@ class RouteWiseOrchestrator:
                                         },
                                     }
                                 )
-
                 elif tool_name == "compliance_rag_tool":
-                    query = str(tool_args.get("query") or state["sanitized_question"])
-                    if shipments:
-                        s0 = shipments[0]
-                        query = (
-                            f"{query} {s0.get('product_type', '')} "
-                            f"{s0.get('cold_chain_status', '')} "
-                            f"{s0.get('hs_code', '')} {s0.get('customs_status', '')}"
-                        )
-                    out = self._invoke_with_timeout(self.compliance_tool.run, query=query)
                     rag_result = out
                     summary = out.get("message", "")
                     is_mock = False
-
                 elif tool_name == "weather_tool":
-                    location = str(tool_args.get("location") or "Rotterdam")
-                    out = self._invoke_with_timeout(self.weather_tool.run, location=location)
                     weather_results.append(out)
                     summary = (
                         f"{out.get('location')}: {out.get('condition')} "
                         f"(risk={out.get('risk_level')}, wind={out.get('wind_knots')} kt)"
                     )
                     is_mock = bool(out.get("is_mock", True))
-
                 elif tool_name == "web_search_tool":
-                    query = str(tool_args.get("query") or state["sanitized_question"])
-                    out = self._invoke_with_timeout(self.web_search_tool.run, query=query)
                     web_results.append(out)
                     summary = f"Found {len(out.get('results', []))} maritime advisory result(s)."
                     is_mock = bool(out.get("is_mock", True))
@@ -780,6 +906,45 @@ class RouteWiseOrchestrator:
                     "status": "ok",
                 },
             )
+
+        except CircuitOpenError as exc:
+            duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            record_tool_call(tool_name, "circuit_open", True, duration_ms)
+            record_circuit_breaker_event(tool_name, "short_circuit")
+            errors.append(f"{tool_name}:circuit_open")
+            traces.append(
+                ToolCallTrace(
+                    tool_name=tool_name,
+                    arguments=tool_args,
+                    status="error",
+                    duration_ms=duration_ms,
+                    summary=str(exc),
+                ).model_dump()
+            )
+            logger.warning(
+                "Tool %s short-circuited by open circuit breaker (retry_after=%.1fs)",
+                tool_name,
+                exc.retry_after_seconds,
+                extra={
+                    "request_id": state["request_id"],
+                    "tool_name": tool_name,
+                    "event": "circuit_breaker_short_circuited",
+                },
+            )
+            if self.event_logger is not None:
+                self.event_logger.record(
+                    event_category="tool",
+                    event_type="circuit_breaker_short_circuited",
+                    severity="WARNING",
+                    request_id=state["request_id"],
+                    tenant_id=state["tenant_id"],
+                    user_id=state["user_id"],
+                    message=str(exc),
+                    details={
+                        "tool_name": tool_name,
+                        "retry_after_seconds": round(exc.retry_after_seconds, 2),
+                    },
+                )
 
         except FuturesTimeoutError:
             duration_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -982,19 +1147,28 @@ class RouteWiseOrchestrator:
                 f"### Service Warnings\nSome checks did not complete cleanly: `{', '.join(errors)}`."
             )
 
+        if state.get("budget_exhausted_reason"):
+            sections.append(
+                "### Execution Budget Notice\n"
+                f"Stopped additional tool calls because the request reached `{state['budget_exhausted_reason']}`. "
+                "The summary above uses all evidence gathered within the budget."
+            )
+
         return "\n\n".join(sections)
 
     def _node_synthesize(self, state: OrchestratorState) -> dict[str, Any]:
         rag = state.get("rag_result")
         citations = rag.get("citations", []) if rag else []
         tool_context = self._build_tool_context(state)
+        budget = self._get_budget(state)
 
         llm_answer = None
-        if self.llm_gateway.is_llm_enabled:
+        if self.llm_gateway.is_llm_enabled and budget.check() is None:
             llm_answer = self.llm_gateway.synthesize_with_llm(
                 question=state["sanitized_question"],
                 conversation_summary=state.get("conversation_summary", ""),
                 tool_context=tool_context,
+                budget=budget,
             )
 
         if llm_answer:
@@ -1006,6 +1180,9 @@ class RouteWiseOrchestrator:
         return {"draft_answer": draft, "citations": citations, "llm_degraded": degraded}
 
     def _node_hitl_assess(self, state: OrchestratorState) -> dict[str, Any]:
+        # Idempotency guard for durable checkpoint resumption: never create duplicate review items
+        if state.get("hitl_recorded"):
+            return {}
         reasons = self.hitl_queue.assess_risk_reasons(
             shipments=state.get("shipment_results") or [],
             weather_results=state.get("weather_results") or [],
@@ -1021,7 +1198,7 @@ class RouteWiseOrchestrator:
             reasons=reasons,
             request_id=state.get("request_id"),
         )
-        return {"hitl_summary": summary.model_dump()}
+        return {"hitl_summary": summary.model_dump(), "hitl_recorded": True}
 
     def _node_guardrail_out(self, state: OrchestratorState) -> dict[str, Any]:
         """Runs output guardrails on BOTH freshly generated AND cached answers."""
@@ -1048,6 +1225,9 @@ class RouteWiseOrchestrator:
         }
 
     def _node_persist_and_cache(self, state: OrchestratorState) -> dict[str, Any]:
+        # Idempotency guard for durable checkpoint resumption: never duplicate persisted turns
+        if state.get("persisted"):
+            return {}
         conv_id = state["conversation_id"]
         tenant_id = state["tenant_id"]
         user_id = state["user_id"]
@@ -1168,7 +1348,7 @@ class RouteWiseOrchestrator:
                 shipment_ids=sorted(cache_shipments),
                 document_ids=sorted(cache_docs),
             )
-        return {}
+        return {"persisted": True}
 
     def _prepare_initial_state(self, request: ChatRequest) -> tuple[OrchestratorState, float]:
         t0 = time.perf_counter()
@@ -1189,6 +1369,8 @@ class RouteWiseOrchestrator:
         summary = (conv_detail or {}).get("summary", "")
         prior_state = (conv_detail or {}).get("agent_state") or {}
 
+        checkpoint_thread_id = f"{tenant_id}:{user_id}:{conv_id}:{request_id}"
+        self._new_budget(request_id)
         state: OrchestratorState = {
             "request_id": request_id,
             "tenant_id": tenant_id,
@@ -1200,6 +1382,9 @@ class RouteWiseOrchestrator:
             "conversation_summary": summary,
             "prior_agent_state": prior_state,
             "started_at": t0,
+            "hitl_recorded": False,
+            "persisted": False,
+            "checkpoint_thread_id": checkpoint_thread_id,
         }
         return state, t0
 
@@ -1245,36 +1430,76 @@ class RouteWiseOrchestrator:
         )
 
     # ------------------------------------------------------------------
-    # Public non-streaming entry point
+    # Public non-streaming entry point (with single-flight cache protection & durable checkpoints)
     # ------------------------------------------------------------------
-    def run(self, request: ChatRequest) -> ChatResponse:
+    def run(self, request: ChatRequest, *, checkpoint_thread_id: str | None = None) -> ChatResponse:
         initial_state, t0 = self._prepare_initial_state(request)
+        if checkpoint_thread_id:
+            initial_state["checkpoint_thread_id"] = checkpoint_thread_id
         request_id = initial_state["request_id"]
         tenant_id = initial_state["tenant_id"]
+        user_id = initial_state["user_id"]
         conv_id = initial_state["conversation_id"]
+        thread_id = initial_state["checkpoint_thread_id"]
 
-        with langsmith_run_context(
-            project_name=self.settings.langsmith_project,
-            tags=["routewise-ai", f"mode:{self.llm_gateway.effective_mode}"],
-            metadata={
-                "request_id": request_id,
-                "tenant_id": tenant_id,
-                "conversation_id": conv_id,
-            },
-        ):
-            with trace_span(
-                "routewise_orchestrator",
-                run_type="chain",
-                metadata={"request_id": request_id, "tenant_id": tenant_id, "conversation_id": conv_id},
+        graph_config: dict[str, Any] = {
+            "recursion_limit": max(15, self.settings.max_agent_steps * 3 + 5),
+            "run_name": "RouteWiseOrchestrator",
+            "configurable": {"thread_id": thread_id},
+        }
+
+        try:
+            with langsmith_run_context(
+                project_name=self.settings.langsmith_project,
+                tags=["routewise-ai", f"mode:{self.llm_gateway.effective_mode}"],
+                metadata={
+                    "request_id": request_id,
+                    "tenant_id": tenant_id,
+                    "conversation_id": conv_id,
+                },
             ):
-                final_state = self._graph.invoke(
-                    initial_state,
-                    config={
-                        "recursion_limit": max(15, self.settings.max_agent_steps * 3 + 5),
-                        "run_name": "RouteWiseOrchestrator",
+                with trace_span(
+                    "routewise_orchestrator",
+                    run_type="chain",
+                    metadata={
+                        "request_id": request_id,
+                        "tenant_id": tenant_id,
+                        "conversation_id": conv_id,
                     },
-                )
-        return self._build_chat_response(final_state, t0)
+                ):
+                    if request.bypass_cache or initial_state.get("has_prior_turns"):
+                        final_state = self._graph.invoke(initial_state, config=graph_config)
+                    else:
+                        # Single-flight deduplication prevents concurrent identical queries
+                        # from the same user/tenant from duplicating LLM & tool execution.
+                        with self.semantic_cache.single_flight(
+                            tenant_id, user_id, request.message
+                        ):
+                            final_state = self._graph.invoke(initial_state, config=graph_config)
+            return self._build_chat_response(final_state, t0)
+        finally:
+            self._active_budgets.pop(request_id, None)
+
+    def resume(self, checkpoint_thread_id: str) -> ChatResponse:
+        """Resume an interrupted LangGraph workflow from its persisted checkpoint safely."""
+        if self.checkpointer is None or self.checkpointer.saver is None:
+            raise RuntimeError("Durable checkpointing is disabled; cannot resume workflow.")
+        t0 = time.perf_counter()
+        graph_config: dict[str, Any] = {
+            "recursion_limit": max(15, self.settings.max_agent_steps * 3 + 5),
+            "run_name": "RouteWiseOrchestratorResume",
+            "configurable": {"thread_id": checkpoint_thread_id},
+        }
+        snapshot = self._graph.get_state(graph_config)
+        if not snapshot or not snapshot.values:
+            raise ValueError(f"No saved checkpoint found for thread_id '{checkpoint_thread_id}'.")
+        req_id = str(snapshot.values.get("request_id") or f"resume-{uuid.uuid4().hex[:8]}")
+        self._new_budget(req_id)
+        try:
+            final_state = self._graph.invoke(None, config=graph_config)
+            return self._build_chat_response(final_state, t0)
+        finally:
+            self._active_budgets.pop(req_id, None)
 
     # ------------------------------------------------------------------
     # Public streaming entry point (genuine model token streaming over SSE)

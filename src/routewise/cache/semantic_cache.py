@@ -28,13 +28,16 @@ Automatic invalidation design:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
 
@@ -126,6 +129,17 @@ class SemanticCache:
         self._db: DatabaseManager | None = None
         self._redis = None
         self._redisearch_available = False
+
+        # Single-flight deduplication state (prevents concurrent duplicate LLM/tool work)
+        self._sf_lock = threading.Lock()
+        self._sf_inflight: dict[str, threading.Event] = {}
+        self.singleflight_timeout_seconds: float = float(
+            getattr(settings, "semantic_cache_singleflight_timeout_seconds", 10.0)
+        )
+        self.distributed_singleflight: bool = bool(
+            getattr(settings, "traffic_distributed_pg_locks_enabled", False)
+        )
+        self.singleflight_coalesced_count: int = 0
 
         # Ephemeral store (used when CACHE_BACKEND=memory or external cache unreachable)
         self._mem_entries: dict[str, CacheEntry] = {}
@@ -301,6 +315,102 @@ class SemanticCache:
         for k in expired_keys:
             self._delete_memory_key(k)
         return len(expired_keys)
+
+    @staticmethod
+    def _singleflight_key(tenant_id: str, user_id: str, question: str) -> str:
+        norm_q = " ".join((question or "").strip().lower().split())
+        digest = hashlib.sha256(f"{tenant_id}|{user_id}|{norm_q}".encode("utf-8")).hexdigest()
+        return digest[:24]
+
+    @contextmanager
+    def single_flight(
+        self, tenant_id: str, user_id: str, question: str
+    ) -> Iterator[bool]:
+        """Coordinate concurrent identical queries for `(tenant_id, user_id)`.
+
+        Yields:
+            `True` for the leader request that should compute and populate the cache.
+            `False` for coalesced follower requests that waited for the leader and should
+            re-check `lookup()` before falling back to fresh execution.
+        """
+        if not self.enabled:
+            yield True
+            return
+
+        sf_key = self._singleflight_key(tenant_id, user_id, question)
+        wait_event: threading.Event | None = None
+        is_leader = False
+
+        with self._sf_lock:
+            existing = self._sf_inflight.get(sf_key)
+            if existing is None:
+                my_event = threading.Event()
+                self._sf_inflight[sf_key] = my_event
+                is_leader = True
+            else:
+                wait_event = existing
+
+        if not is_leader and wait_event is not None:
+            self.singleflight_coalesced_count += 1
+            wait_event.wait(timeout=self.singleflight_timeout_seconds)
+            yield False
+            return
+
+        # Optional multi-instance PostgreSQL advisory lock when distributed mode is enabled
+        pg_lock_ctx = None
+        pg_lock_conn = None
+        pg_lock_id: int | None = None
+        if self.distributed_singleflight and self._db is not None and self._db.backend == "postgresql":
+            try:
+                pg_lock_id = int(sf_key[:8], 16) % 2_000_000_000
+                pg_lock_ctx = self._db.write_connection(connect_timeout=2)
+                pg_lock_conn = pg_lock_ctx.__enter__()
+                row = self._db.execute_fetchone(
+                    pg_lock_conn,
+                    "SELECT pg_try_advisory_lock(%s, %s) AS locked",
+                    (720_200, pg_lock_id),
+                )
+                if not (row and row.get("locked")):
+                    # Another replica is computing this exact key; brief bounded wait then follower re-check
+                    pg_lock_ctx.__exit__(None, None, None)
+                    pg_lock_ctx = None
+                    pg_lock_conn = None
+                    pg_lock_id = None
+                    time.sleep(min(0.5, self.singleflight_timeout_seconds))
+                    self.singleflight_coalesced_count += 1
+                    try:
+                        yield False
+                    finally:
+                        with self._sf_lock:
+                            ev = self._sf_inflight.pop(sf_key, None)
+                            if ev is not None:
+                                ev.set()
+                    return
+            except Exception:
+                pg_lock_ctx = None
+                pg_lock_conn = None
+                pg_lock_id = None
+
+        try:
+            yield True
+        finally:
+            if pg_lock_conn is not None and pg_lock_id is not None and self._db is not None:
+                try:
+                    self._db.execute_fetchone(
+                        pg_lock_conn,
+                        "SELECT pg_advisory_unlock(%s, %s)",
+                        (720_200, pg_lock_id),
+                    )
+                except Exception:
+                    pass
+                try:
+                    pg_lock_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+            with self._sf_lock:
+                ev = self._sf_inflight.pop(sf_key, None)
+                if ev is not None:
+                    ev.set()
 
     def lookup(
         self,

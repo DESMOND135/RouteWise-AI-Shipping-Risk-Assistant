@@ -101,6 +101,27 @@ LLM_TOKENS_TOTAL = Counter(
     registry=ROUTEWISE_METRICS_REGISTRY,
 )
 
+LOAD_SHED_TOTAL = Counter(
+    "routewise_load_shed_total",
+    "Total requests shed by traffic admission control (queue_full, queue_timeout, distributed_busy).",
+    labelnames=("reason",),
+    registry=ROUTEWISE_METRICS_REGISTRY,
+)
+
+CIRCUIT_BREAKER_EVENTS_TOTAL = Counter(
+    "routewise_circuit_breaker_events_total",
+    "Circuit breaker state transitions and short-circuits per service.",
+    labelnames=("service", "event"),
+    registry=ROUTEWISE_METRICS_REGISTRY,
+)
+
+LLM_ESTIMATED_COST_USD_TOTAL = Counter(
+    "routewise_llm_estimated_cost_usd_total",
+    "Estimated USD cost for LLM calls where published reference pricing is available.",
+    labelnames=("provider", "model"),
+    registry=ROUTEWISE_METRICS_REGISTRY,
+)
+
 
 def _is_configured(val: str) -> bool:
     s = (val or "").strip()
@@ -145,6 +166,25 @@ def record_guardrail_block(stage: str) -> None:
 def record_hitl_event(action: str) -> None:
     safe_action = (action or "unknown").lower()[:24]
     HITL_REVIEWS_TOTAL.labels(action=safe_action).inc()
+
+
+def record_load_shed(reason: str) -> None:
+    safe_reason = (reason or "unknown").lower()[:32]
+    LOAD_SHED_TOTAL.labels(reason=safe_reason).inc()
+
+
+def record_circuit_breaker_event(service: str, event: str) -> None:
+    safe_service = (service or "unknown").lower()[:48]
+    safe_event = (event or "unknown").lower()[:32]
+    CIRCUIT_BREAKER_EVENTS_TOTAL.labels(service=safe_service, event=safe_event).inc()
+
+
+def record_llm_estimated_cost(provider: str, model: str, cost_usd: float) -> None:
+    if cost_usd > 0:
+        LLM_ESTIMATED_COST_USD_TOTAL.labels(
+            provider=(provider or "unknown")[:32],
+            model=(model or "unknown")[:64],
+        ).inc(float(cost_usd))
 
 
 def extract_and_record_llm_usage(provider: str, model: str, ai_message: Any) -> tuple[int, int]:

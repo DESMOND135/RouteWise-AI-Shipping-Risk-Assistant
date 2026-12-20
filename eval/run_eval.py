@@ -50,6 +50,8 @@ def run_evaluation(dataset_path: Path | None = None) -> dict:
             weather_provider="mock",
             web_search_provider="mock",
             langsmith_tracing=False,
+            durable_checkpoints_enabled=False,
+            db_event_logging_enabled=False,
         )
         container = build_container(settings=settings, auto_bootstrap=True)
 

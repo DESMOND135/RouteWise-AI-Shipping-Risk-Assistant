@@ -161,6 +161,27 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS compliance_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    document_name TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    embedding_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    embedding_dim INTEGER NOT NULL DEFAULT 384,
+    embedding vector(384),
+    text_search TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_doc_page
+    ON compliance_chunks (document_name, page_number);
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_fts
+    ON compliance_chunks USING gin (text_search);
+CREATE INDEX IF NOT EXISTS idx_compliance_chunks_embedding_hnsw
+    ON compliance_chunks USING hnsw (embedding vector_cosine_ops);
+
 -- 5d. Selected Operational & Security Event Logs (30-day default retention, zero secrets/chat content)
 CREATE TABLE IF NOT EXISTS application_logs (
     log_id BIGSERIAL PRIMARY KEY,
