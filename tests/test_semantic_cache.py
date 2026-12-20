@@ -12,6 +12,7 @@ from routewise.cache.semantic_cache import (
     ALL_SHIPMENTS_TAG,
     SemanticCache,
     is_context_dependent_followup,
+    resolve_cache_ttl_seconds,
 )
 from routewise.config import PROJECT_ROOT, Settings
 from routewise.rag.embeddings import HashingEmbedder
@@ -23,9 +24,7 @@ from routewise.storage.database import DatabaseManager
 from routewise.storage.shipment_repo import ShipmentRepository
 
 
-def test_default_semantic_cache_uses_database_and_90_day_ttl(monkeypatch):
-    monkeypatch.delenv("CACHE_BACKEND", raising=False)
-    monkeypatch.delenv("SEMANTIC_CACHE_TTL_SECONDS", raising=False)
+def test_default_semantic_cache_uses_database_and_90_day_ttl():
     cfg = Settings(_env_file=None)
     assert cfg.cache_backend == "database"
     assert cfg.semantic_cache_ttl_seconds == 90 * 86400  # 7,776,000 seconds (90 days)
@@ -333,6 +332,7 @@ def test_orchestrator_with_database_cache_enforces_output_guardrails_and_followu
             "cache_backend": "database",
             "llm_provider": "demo",
             "local_auth_required": False,
+            "durable_checkpoints_enabled": False,
         }
     )
     container = build_container(settings=cfg, auto_bootstrap=True)
@@ -370,3 +370,62 @@ def test_orchestrator_with_database_cache_enforces_output_guardrails_and_followu
     assert "ops@example.com" not in r_scrub.answer
     assert "gsk_secretleakedtoken123456" not in r_scrub.answer
     assert r_scrub.guardrails.pii_redacted is True
+
+
+def test_source_aware_tiered_cache_ttls_and_volatile_bypass(test_settings: Settings, tmp_path: Path):
+    cfg = test_settings.model_copy(
+        update={
+            "storage_backend": "sqlite",
+            "sqlite_db_path": str(tmp_path / "tiered_ttl.db"),
+            "local_vector_index_path": str(tmp_path / "tiered_vec.json"),
+            "cache_backend": "database",
+            "semantic_cache_ttl_seconds": 90 * 86400,
+            "semantic_cache_shipment_ttl_seconds": 900,
+            "semantic_cache_weather_ttl_seconds": 600,
+            "semantic_cache_web_search_ttl_seconds": 0,
+            "local_auth_required": False,
+            "durable_checkpoints_enabled": False,
+        }
+    )
+
+    # Unit checks for resolve_cache_ttl_seconds
+    assert resolve_cache_ttl_seconds(["compliance_rag_tool"], cfg) == 90 * 86400
+    assert resolve_cache_ttl_seconds(["shipment_tool"], cfg) == 900
+    assert resolve_cache_ttl_seconds(["weather_tool"], cfg) == 600
+    assert resolve_cache_ttl_seconds(["shipment_tool", "weather_tool", "compliance_rag_tool"], cfg) == 600
+    assert resolve_cache_ttl_seconds(["web_search_tool"], cfg) is None
+    assert resolve_cache_ttl_seconds(["shipment_tool", "web_search_tool"], cfg) is None
+
+    # End-to-end check: web_search_tool response is NOT cached; weather response gets 10m TTL
+    container = build_container(settings=cfg, auto_bootstrap=True)
+    try:
+        q_news = "What are the latest maritime port congestion news advisories for Rotterdam?"
+        r_news1 = container.orchestrator.run(
+            ChatRequest(message=q_news, tenant_id="tenant-acme", user_id="user1")
+        )
+        assert r_news1.cache_status == "MISS"
+        r_news2 = container.orchestrator.run(
+            ChatRequest(message=q_news, tenant_id="tenant-acme", user_id="user1")
+        )
+        # Web search bypassed caching -> 2nd identical query is still MISS
+        assert r_news2.cache_status == "MISS"
+
+        q_wx = "Check marine storm weather forecast at Rotterdam port."
+        container.orchestrator.run(
+            ChatRequest(message=q_wx, tenant_id="tenant-acme", user_id="user1")
+        )
+        with container.db.write_connection() as conn:
+            row = container.db.execute_fetchone(
+                conn,
+                "SELECT created_at, expires_at, expires_at_epoch FROM semantic_cache WHERE question = %s",
+                (q_wx,),
+            )
+        assert row is not None
+        from datetime import datetime
+
+        ttl_actual = (
+            datetime.fromisoformat(row["expires_at"]) - datetime.fromisoformat(row["created_at"])
+        ).total_seconds()
+        assert 590 <= ttl_actual <= 610  # 10 minutes, NOT 90 days
+    finally:
+        container.event_logger.stop()

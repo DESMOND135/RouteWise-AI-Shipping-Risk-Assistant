@@ -239,6 +239,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run RouteWise AI offline deterministic evaluation.")
     parser.add_argument("--fail-under-tool-acc", type=float, default=0.0)
     parser.add_argument("--fail-under-safety", type=float, default=0.0)
+    parser.add_argument("--fail-under-rag-pass", type=float, default=0.0)
+    parser.add_argument("--fail-under-extraction-f1", type=float, default=0.0)
     args = parser.parse_args()
 
     report = run_evaluation()
@@ -259,6 +261,14 @@ def main() -> None:
     if s["safety_pass_rate"] < args.fail_under_safety:
         sys.exit(
             f"Safety pass rate {s['safety_pass_rate']} below threshold {args.fail_under_safety}"
+        )
+    if s["rag_pass_rate"] < args.fail_under_rag_pass:
+        sys.exit(
+            f"RAG pass rate {s['rag_pass_rate']} below threshold {args.fail_under_rag_pass}"
+        )
+    if s["extraction_avg_f1"] < args.fail_under_extraction_f1:
+        sys.exit(
+            f"Extraction F1 {s['extraction_avg_f1']} below threshold {args.fail_under_extraction_f1}"
         )
 
 

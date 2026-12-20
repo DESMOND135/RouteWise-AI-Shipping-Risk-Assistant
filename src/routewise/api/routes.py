@@ -384,7 +384,9 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
     @app.post("/api/v1/auth/login", response_model=LoginResponse, tags=["auth"])
     async def login(payload: LoginRequest, request: Request) -> LoginResponse:
         c = _container(request)
-        token, sess = c.auth_service.login(payload.username, payload.password)
+        token, sess = await asyncio.to_thread(
+            c.auth_service.login, payload.username, payload.password
+        )
         return LoginResponse(
             session_token=token,
             user=AuthUserResponse(

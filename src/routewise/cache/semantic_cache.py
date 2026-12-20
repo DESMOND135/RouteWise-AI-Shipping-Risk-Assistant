@@ -103,6 +103,33 @@ class CacheLookupResult:
     cache_key: str | None = None
 
 
+def resolve_cache_ttl_seconds(tool_names: list[str], settings: Settings) -> int | None:
+    """Compute source-aware TTL for a cached response based on which tools were used.
+
+    - Compliance-only answers use the full `semantic_cache_ttl_seconds` (90 days).
+    - Shipment answers use `semantic_cache_shipment_ttl_seconds` (15 minutes).
+    - Weather answers use `semantic_cache_weather_ttl_seconds` (10 minutes).
+    - Web-search answers use `semantic_cache_web_search_ttl_seconds` (0 = bypass cache).
+    - Multi-tool answers take the shortest TTL; if any tool has TTL 0, returns None (do not cache).
+    """
+    if not tool_names:
+        return None
+    tool_ttls: list[int] = []
+    for name in tool_names:
+        if name == "web_search_tool":
+            tool_ttls.append(int(settings.semantic_cache_web_search_ttl_seconds))
+        elif name == "weather_tool":
+            tool_ttls.append(int(settings.semantic_cache_weather_ttl_seconds))
+        elif name == "shipment_tool":
+            tool_ttls.append(int(settings.semantic_cache_shipment_ttl_seconds))
+        elif name == "compliance_rag_tool":
+            tool_ttls.append(int(settings.semantic_cache_ttl_seconds))
+        else:
+            tool_ttls.append(int(settings.semantic_cache_shipment_ttl_seconds))
+    shortest = min(tool_ttls)
+    return None if shortest <= 0 else shortest
+
+
 class SemanticCache:
     """Unified semantic cache supporting PostgreSQL (pgvector), SQLite, Redis, and memory."""
 
@@ -696,9 +723,13 @@ class SemanticCache:
         payload: dict[str, Any],
         shipment_ids: list[str] | None = None,
         document_ids: list[str] | None = None,
+        ttl_seconds: float | None = None,
     ) -> str | None:
         """Store a cacheable response scoped strictly to `(tenant_id, user_id)`."""
         if not self.enabled:
+            return None
+        effective_ttl = float(self.ttl) if ttl_seconds is None else float(ttl_seconds)
+        if effective_ttl <= 0:
             return None
 
         q_vec = self.embedder.embed_query(question)
@@ -706,7 +737,7 @@ class SemanticCache:
         norm_shipments = sorted({s.strip().upper() for s in (shipment_ids or []) if s and s.strip()})
         norm_docs = sorted({d.strip() for d in (document_ids or []) if d and d.strip()})
         now_epoch = time.time()
-        exp_epoch = now_epoch + float(self.ttl)
+        exp_epoch = now_epoch + effective_ttl
         now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
         exp_dt = datetime.fromtimestamp(exp_epoch, tz=timezone.utc)
         answer_text = str(payload.get("answer") or "")
@@ -822,7 +853,7 @@ class SemanticCache:
 
         if self._redis is not None:
             try:
-                ttl_int = max(1, int(round(self.ttl)))
+                ttl_int = max(1, int(round(effective_ttl)))
                 vec_bytes = np.asarray(q_vec, dtype=np.float32).tobytes()
                 pipe = self._redis.pipeline()
                 pipe.hset(

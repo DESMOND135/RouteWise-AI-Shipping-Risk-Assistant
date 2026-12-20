@@ -35,7 +35,13 @@ services:
       - key: CACHE_BACKEND
         value: database # Persistent semantic_cache table in Neon PostgreSQL (pgvector cosine + 90-day TTL)
       - key: SEMANTIC_CACHE_TTL_SECONDS
-        value: "7776000" # 90 days (90 * 86400s); applies ONLY to semantic_cache, not shipments or conversations
+        value: "7776000" # 90 days for static compliance-SOP-only answers
+      - key: SEMANTIC_CACHE_SHIPMENT_TTL_SECONDS
+        value: "900" # 15 minutes for shipment status answers (also auto-invalidated by DB trigger)
+      - key: SEMANTIC_CACHE_WEATHER_TTL_SECONDS
+        value: "600" # 10 minutes for weather answers
+      - key: SEMANTIC_CACHE_WEB_SEARCH_TTL_SECONDS
+        value: "0" # Bypass caching for volatile web search advisories
       - key: LLM_PROVIDER
         value: groq
       - key: GROQ_API_KEY

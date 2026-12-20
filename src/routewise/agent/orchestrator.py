@@ -44,6 +44,7 @@ from routewise.cache.semantic_cache import (
     ALL_COMPLIANCE_DOCS_TAG,
     ALL_SHIPMENTS_TAG,
     SemanticCache,
+    resolve_cache_ttl_seconds,
 )
 from routewise.config import Settings
 from routewise.hitl.review_queue import HitlReviewQueue
@@ -1304,6 +1305,15 @@ class RouteWiseOrchestrator:
         )
         if should_cache:
             traces_list = state.get("tool_traces") or []
+            used_tool_names = [str(t.get("tool_name") or "") for t in traces_list]
+            effective_ttl = resolve_cache_ttl_seconds(used_tool_names, self.settings)
+            if effective_ttl is None:
+                logger.info(
+                    "Skipping semantic cache write for volatile tools=%s",
+                    used_tool_names,
+                    extra={"request_id": state["request_id"], "event": "semantic_cache_volatile_bypass"},
+                )
+                return {"persisted": True}
             cache_shipments: set[str] = {
                 str(s).strip().upper()
                 for s in (state.get("referenced_shipment_ids") or [])
@@ -1347,6 +1357,7 @@ class RouteWiseOrchestrator:
                 },
                 shipment_ids=sorted(cache_shipments),
                 document_ids=sorted(cache_docs),
+                ttl_seconds=effective_ttl,
             )
         return {"persisted": True}
 

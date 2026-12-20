@@ -93,8 +93,11 @@ class RouteWiseApiUser(HttpUser):
             name="/api/v1/chat",
             catch_response=True,
         ) as resp:
-            if resp.status_code in (200, 503):
-                # 503 is expected backpressure/load-shedding under deliberate stress overload
+            if resp.status_code == 200:
+                resp.success()
+            elif resp.status_code == 503:
+                # Expected traffic backpressure / load shedding under high concurrency
+                resp.request_meta["name"] = "/api/v1/chat [503_load_shed]"
                 resp.success()
             else:
                 resp.failure(f"Unexpected HTTP {resp.status_code}")
