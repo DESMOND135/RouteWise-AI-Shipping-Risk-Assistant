@@ -734,6 +734,8 @@ class DatabaseManager:
             if self._readonly_engine is not None:
                 pooled = self._readonly_engine.raw_connection()
                 try:
+                    # Clear any open transaction left by SQLAlchemy pool_pre_ping before toggling read_only
+                    pooled.rollback()
                     driver_conn = pooled.driver_connection
                     driver_conn.row_factory = dict_row
                     driver_conn.read_only = True
