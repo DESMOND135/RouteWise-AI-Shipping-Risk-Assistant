@@ -534,9 +534,7 @@ class DatabaseManager:
             )
 
             ro_raw = (self.settings.shipment_readonly_database_url or "").strip()
-            use_ro_role = bool(ro_raw and "change_me_local_ro_pw" not in ro_raw) or (
-                "localhost" in ro_raw and "localhost" in self.settings.database_url
-            )
+            use_ro_role = bool(ro_raw and "change_me_local_ro_pw" not in ro_raw)
             ro_target = ro_raw if use_ro_role else self.settings.database_url
             ro_url = self._to_sqlalchemy_psycopg_url(ro_target)
             self._readonly_engine = create_engine(
@@ -749,9 +747,7 @@ class DatabaseManager:
                 return
 
             ro_url = (self.settings.shipment_readonly_database_url or "").strip()
-            use_ro_role = bool(ro_url and "change_me_local_ro_pw" not in ro_url) or (
-                "localhost" in ro_url and "localhost" in self.settings.database_url
-            )
+            use_ro_role = bool(ro_url and "change_me_local_ro_pw" not in ro_url)
             target_url = ro_url if use_ro_role else self.settings.database_url
             conn = psycopg.connect(
                 target_url,
