@@ -90,7 +90,7 @@ class RouteWiseApiUser(HttpUser):
             "/api/v1/chat",
             json={"message": q},
             headers=self.headers,
-            name="/api/v1/chat",
+            name="/api/v1/chat [200_ok]",
             catch_response=True,
         ) as resp:
             if resp.status_code == 200:

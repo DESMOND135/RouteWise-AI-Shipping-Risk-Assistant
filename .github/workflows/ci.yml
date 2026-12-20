@@ -190,3 +190,38 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgresql://routewise_app:ci_local_test_password@localhost:5432/routewise_ci
         run: pytest tests/test_distributed_postgres_coordination.py -v
+
+      - name: Run 25, 50, and 100 VU Locust load tests against PostgreSQL (mock LLM)
+        env:
+          TEST_POSTGRES_URL: postgresql://routewise_app:ci_local_test_password@localhost:5432/routewise_ci
+          BENCHMARK_OUT_DIR: benchmark_results
+        run: python scripts/run_locust_benchmark.py
+
+      - name: Upload PostgreSQL Locust benchmark artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: routewise-postgres-locust-benchmark
+          path: benchmark_results/
+          retention-days: 30
+
+  deploy-render:
+    name: 5. Gated Deploy to Render (After All CI & Eval Gates Pass)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - quality-tests-eval
+      - docker-build
+      - terraform-validate
+      - distributed-postgres-test
+    steps:
+      - name: Trigger Render Deploy Hook (gated on all 4 quality jobs)
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "RENDER_DEPLOY_HOOK_URL secret is not configured in GitHub Actions yet."
+            echo "Add your Render Deploy Hook URL under GitHub -> Settings -> Secrets -> Actions -> RENDER_DEPLOY_HOOK_URL."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Triggered gated Render deployment after all CI and evaluation gates passed."

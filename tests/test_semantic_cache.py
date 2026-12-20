@@ -429,3 +429,60 @@ def test_source_aware_tiered_cache_ttls_and_volatile_bypass(test_settings: Setti
         assert 590 <= ttl_actual <= 610  # 10 minutes, NOT 90 days
     finally:
         container.event_logger.stop()
+
+
+def test_legacy_90_day_cached_entries_are_reconciled_to_source_aware_ttls(tmp_path: Path):
+    cfg = Settings(
+        _env_file=None,
+        storage_backend="sqlite",
+        sqlite_db_path=str(tmp_path / "legacy_ttl.db"),
+        cache_backend="database",
+        semantic_cache_ttl_seconds=90 * 86400,
+        semantic_cache_shipment_ttl_seconds=900,
+        semantic_cache_weather_ttl_seconds=600,
+        semantic_cache_web_search_ttl_seconds=0,
+    )
+    db = DatabaseManager(cfg)
+    db.init_schema()
+    cache = SemanticCache(embedder=HashingEmbedder(), settings=cfg, db=db)
+
+    # Simulate 3 legacy rows inserted with the old uniform 90-day TTL
+    k_web = cache.store(
+        "tenant-acme",
+        "user1",
+        "Latest Rotterdam congestion news",
+        {"answer": "Old news", "tool_calls": [{"tool_name": "web_search_tool"}]},
+        ttl_seconds=90 * 86400,
+    )
+    k_shp = cache.store(
+        "tenant-acme",
+        "user1",
+        "Status of SHP-2026-1004",
+        {"answer": "Old shipment status", "tool_calls": [{"tool_name": "shipment_tool"}]},
+        shipment_ids=["SHP-2026-1004"],
+        ttl_seconds=90 * 86400,
+    )
+    k_sop = cache.store(
+        "tenant-acme",
+        "user1",
+        "Required storage temperature for pasteurized milk",
+        {"answer": "0C to +4C", "tool_calls": [{"tool_name": "compliance_rag_tool"}]},
+        ttl_seconds=90 * 86400,
+    )
+    assert k_web and k_shp and k_sop
+
+    deleted, shortened = cache.reconcile_legacy_ttls()
+    assert deleted == 1  # legacy web_search_tool row deleted (TTL=0)
+    assert shortened == 1  # legacy shipment_tool row shortened from 90d -> 15m
+
+    with db.write_connection() as conn:
+        assert db.execute_fetchone(conn, "SELECT 1 FROM semantic_cache WHERE cache_key = %s", (k_web,)) is None
+        shp_row = db.execute_fetchone(conn, "SELECT created_at, expires_at FROM semantic_cache WHERE cache_key = %s", (k_shp,))
+        sop_row = db.execute_fetchone(conn, "SELECT created_at, expires_at FROM semantic_cache WHERE cache_key = %s", (k_sop,))
+
+    from datetime import datetime
+
+    shp_ttl = (datetime.fromisoformat(shp_row["expires_at"]) - datetime.fromisoformat(shp_row["created_at"])).total_seconds()
+    sop_ttl = (datetime.fromisoformat(sop_row["expires_at"]) - datetime.fromisoformat(sop_row["created_at"])).total_seconds()
+    assert 890 <= shp_ttl <= 910  # shortened to 15 minutes
+    assert sop_ttl >= 89 * 86400  # compliance-only retains 90 days

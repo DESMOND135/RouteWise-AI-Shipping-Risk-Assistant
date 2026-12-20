@@ -16,7 +16,7 @@ services:
     dockerContext: .
     plan: free
     healthCheckPath: /health
-    autoDeploy: true
+    autoDeploy: false # Gated: deploys are triggered ONLY by GitHub Actions Job 5 after all tests & eval thresholds pass
     envVars:
       - key: APP_ENV
         value: production

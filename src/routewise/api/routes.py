@@ -743,12 +743,15 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
 
     @app.post("/api/v1/cache/cleanup", tags=["cache"])
     async def cleanup_expired_semantic_cache(request: Request) -> dict:
-        """Delete expired rows strictly from `semantic_cache` (admin/reviewer only)."""
+        """Reconcile legacy TTLs and delete expired rows strictly from `semantic_cache` (admin/reviewer only)."""
         c = _container(request)
         _require_reviewer_session(request)
+        legacy_deleted, legacy_shortened = c.semantic_cache.reconcile_legacy_ttls()
         removed = c.semantic_cache.cleanup_expired()
         return {
             "expired_entries_removed": removed,
+            "legacy_entries_deleted": legacy_deleted,
+            "legacy_entries_shortened": legacy_shortened,
             "backend": c.semantic_cache.backend_name,
             "ttl_seconds": int(c.semantic_cache.ttl),
         }

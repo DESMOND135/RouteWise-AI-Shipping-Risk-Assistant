@@ -195,6 +195,7 @@ class SemanticCache:
                 self.backend_name = "sqlite_cosine"
 
             if self.enabled:
+                self.reconcile_legacy_ttls()
                 self.cleanup_expired()
             logger.info(
                 "SemanticCache initialized on database backend (%s, ttl=%ds)",
@@ -296,6 +297,142 @@ class SemanticCache:
         if (now_mono - self._last_cleanup_monotonic) >= self.cleanup_interval_seconds:
             self._last_cleanup_monotonic = now_mono
             self.cleanup_expired()
+
+    def _extract_entry_tools(
+        self, payload: dict[str, Any], shipment_ids: list[str] | None = None
+    ) -> list[str]:
+        tools = [
+            str(tc.get("tool_name") or "")
+            for tc in (payload.get("tool_calls") or [])
+            if isinstance(tc, dict) and tc.get("tool_name")
+        ]
+        if not tools and shipment_ids:
+            tools = ["shipment_tool"]
+        return tools
+
+    def reconcile_legacy_ttls(self) -> tuple[int, int]:
+        """Bring pre-existing cached rows into compliance with source-aware TTL rules.
+
+        - Deletes rows whose tool mix is now non-cacheable (e.g., `web_search_tool` with TTL=0)
+          or whose `created_at + source_ttl` is already in the past.
+        - Shortens `expires_at` on older 90-day rows (e.g., legacy shipment or weather entries)
+          whose remaining TTL exceeds the configured source-aware TTL.
+
+        Returns `(deleted_count, shortened_count)`.
+        """
+        if self._db is None:
+            return 0, 0
+
+        now_epoch = time.time()
+        now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+        deleted = 0
+        shortened = 0
+
+        try:
+            with self._db.write_connection() as conn:
+                if self._db.backend == "postgresql":
+                    rows = self._db.execute_fetchall(
+                        conn,
+                        """
+                        SELECT cache_key, payload_json, shipment_ids, created_at, expires_at
+                        FROM semantic_cache
+                        WHERE expires_at > %s
+                        """,
+                        (now_dt,),
+                    )
+                else:
+                    rows = self._db.execute_fetchall(
+                        conn,
+                        """
+                        SELECT cache_key, payload_json, shipment_ids, created_at, expires_at, expires_at_epoch
+                        FROM semantic_cache
+                        WHERE expires_at_epoch > %s
+                        """,
+                        (now_epoch,),
+                    )
+
+                for r in rows:
+                    raw_p = r.get("payload_json")
+                    payload = json.loads(raw_p) if isinstance(raw_p, str) else dict(raw_p or {})
+                    raw_s = r.get("shipment_ids")
+                    shp_ids = json.loads(raw_s) if isinstance(raw_s, str) else list(raw_s or [])
+                    tools = self._extract_entry_tools(payload, shp_ids)
+                    if not tools:
+                        continue
+
+                    max_ttl = resolve_cache_ttl_seconds(tools, self.settings)
+                    created_val = r["created_at"]
+                    created_dt = (
+                        created_val
+                        if isinstance(created_val, datetime)
+                        else datetime.fromisoformat(str(created_val))
+                    )
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    created_epoch = created_dt.timestamp()
+
+                    if max_ttl is None:
+                        self._db.execute_write(
+                            conn,
+                            "DELETE FROM semantic_cache WHERE cache_key = %s",
+                            (r["cache_key"],),
+                        )
+                        deleted += 1
+                        continue
+
+                    capped_epoch = created_epoch + float(max_ttl)
+                    if capped_epoch <= now_epoch:
+                        self._db.execute_write(
+                            conn,
+                            "DELETE FROM semantic_cache WHERE cache_key = %s",
+                            (r["cache_key"],),
+                        )
+                        deleted += 1
+                        continue
+
+                    exp_val = r["expires_at"]
+                    exp_dt = (
+                        exp_val
+                        if isinstance(exp_val, datetime)
+                        else datetime.fromisoformat(str(exp_val))
+                    )
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    if exp_dt.timestamp() > capped_epoch + 1.0:
+                        capped_dt = datetime.fromtimestamp(capped_epoch, tz=timezone.utc)
+                        if self._db.backend == "postgresql":
+                            self._db.execute_write(
+                                conn,
+                                "UPDATE semantic_cache SET expires_at = %s WHERE cache_key = %s",
+                                (capped_dt, r["cache_key"]),
+                            )
+                        else:
+                            self._db.execute_write(
+                                conn,
+                                """
+                                UPDATE semantic_cache
+                                SET expires_at = %s, expires_at_epoch = %s
+                                WHERE cache_key = %s
+                                """,
+                                (capped_dt.isoformat(), capped_epoch, r["cache_key"]),
+                            )
+                        shortened += 1
+
+                conn.commit()
+            if deleted or shortened:
+                logger.info(
+                    "Reconciled legacy semantic_cache TTLs: deleted=%d shortened=%d",
+                    deleted,
+                    shortened,
+                    extra={"event": "semantic_cache_ttl_reconciled"},
+                )
+        except Exception as exc:
+            logger.warning(
+                "Legacy semantic_cache TTL reconciliation failed (%s).",
+                type(exc).__name__,
+                extra={"event": "cache_backend_error", "error_type": type(exc).__name__},
+            )
+        return deleted, shortened
 
     def cleanup_expired(self) -> int:
         """Delete expired rows strictly from `semantic_cache` (never shipments or conversations)."""
