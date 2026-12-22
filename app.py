@@ -68,11 +68,13 @@ def _auth_headers(token: str | None = None) -> dict[str, str]:
 
 
 def _clear_chat_state() -> None:
-    """Immediately wipe all visible chat state so nothing leaks across users."""
+    """Immediately wipe all visible chat and PDF Q&A state so nothing leaks across users."""
     st.session_state.messages = []
     st.session_state.conversation_id = None
     st.session_state.queued_prompt = None
     st.session_state.messages_owner = None
+    st.session_state.pdf_qa_active_runs = []
+    st.session_state.pdf_qa_report_cache = {}
 
 
 def _handle_unauthorized() -> None:
@@ -635,6 +637,239 @@ def _render_developer_diagnostics(meta: dict[str, Any]) -> None:
             st.caption(f"Request ID: `{meta['request_id']}`")
 
 
+def _post_pdf_upload(
+    file_name: str,
+    file_bytes: bytes,
+    content_type: str,
+    bypass_cache: bool,
+    token: str,
+) -> tuple[int, Any]:
+    with httpx.Client(timeout=180.0) as client:
+        resp = client.post(
+            f"{API_BASE_URL}/api/v1/pdf-qa/upload",
+            files={"file": (file_name, file_bytes, content_type or "application/pdf")},
+            data={"bypass_cache": "true" if bypass_cache else "false"},
+            headers=_auth_headers(token),
+        )
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"detail": resp.text}
+        if resp.status_code == 401:
+            _handle_unauthorized()
+        return resp.status_code, body
+
+
+def _get_pdf_report_bytes(run_id: str, token: str) -> bytes | None:
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.get(
+                f"{API_BASE_URL}/api/v1/pdf-qa/runs/{run_id}/report",
+                headers=_auth_headers(token),
+            )
+            if resp.status_code == 401:
+                _handle_unauthorized()
+                return None
+            if resp.status_code == 200:
+                return resp.content
+            return None
+    except Exception:
+        return None
+
+
+def _render_pdf_qa_panel(
+    tenant_id: str,
+    username: str,
+    session_token: str,
+    bypass_cache: bool,
+) -> None:
+    """Render the multi-PDF Question Answering upload panel, progress, answers, and PDF download."""
+    st.markdown(
+        "Upload one or more PDF documents containing dairy-shipping questions (numbered or "
+        "ending in `?`). RouteWise extracts questions in original order, runs each through the "
+        "existing LangGraph workflow and guardrails, and generates downloadable PDF reports."
+    )
+    st.caption(
+        "Limits: **max 5 PDF files per upload**, **20 MB per PDF**, **100 MB total per upload**, "
+        "and **100 pages per PDF**. Uploaded question PDFs are stored by SHA-256 hash strictly "
+        "for your account to detect duplicates and are never indexed as compliance knowledge."
+    )
+
+    uploaded_files = st.file_uploader(
+        "Upload Questions PDF(s)",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key=f"pdf_qa_uploader_{tenant_id}_{username}_{st.session_state.get('session_epoch', 0)}",
+    )
+    if uploaded_files:
+        max_files = 5
+        max_mb_per_file = 20
+        max_total_mb = 100
+        total_bytes = sum(len(f.getvalue()) for f in uploaded_files)
+        limit_error = ""
+        if len(uploaded_files) > max_files:
+            limit_error = (
+                f"Too many files selected ({len(uploaded_files)}). "
+                f"Maximum allowed is {max_files} PDF files per upload."
+            )
+        elif total_bytes > max_total_mb * 1024 * 1024:
+            limit_error = (
+                f"Total upload size ({total_bytes / (1024 * 1024):.1f} MB) exceeds the "
+                f"maximum allowed {max_total_mb} MB per upload."
+            )
+        else:
+            for f in uploaded_files:
+                f_mb = len(f.getvalue()) / (1024 * 1024)
+                if f_mb > max_mb_per_file:
+                    limit_error = (
+                        f"File '{f.name}' ({f_mb:.1f} MB) exceeds the maximum allowed "
+                        f"{max_mb_per_file} MB per PDF."
+                    )
+                    break
+
+        if limit_error:
+            st.error(limit_error)
+        elif st.button(
+            f"Extract & Answer Questions ({len(uploaded_files)} PDF{'s' if len(uploaded_files) != 1 else ''})",
+            type="primary",
+            key=f"pdf_qa_submit_{tenant_id}_{username}",
+        ):
+            progress_bar = st.progress(0.0, text="Starting PDF processing...")
+            completed_runs: list[dict[str, Any]] = []
+            report_cache: dict[str, bytes] = dict(st.session_state.get("pdf_qa_report_cache") or {})
+            errors: list[str] = []
+
+            total_count = len(uploaded_files)
+            for idx, uf in enumerate(uploaded_files, start=1):
+                progress_bar.progress(
+                    (idx - 1) / total_count,
+                    text=f"Processing PDF {idx} of {total_count}: {uf.name}...",
+                )
+                try:
+                    code, body = _post_pdf_upload(
+                        file_name=uf.name,
+                        file_bytes=uf.getvalue(),
+                        content_type=uf.type or "application/pdf",
+                        bypass_cache=bypass_cache,
+                        token=session_token,
+                    )
+                except Exception:
+                    errors.append(
+                        f"{uf.name}: Unable to reach the RouteWise backend while processing this PDF."
+                    )
+                    continue
+
+                if code == 200 and isinstance(body, dict) and body.get("run_id"):
+                    completed_runs.append(body)
+                    pdf_bytes = _get_pdf_report_bytes(body["run_id"], session_token)
+                    if pdf_bytes:
+                        report_cache[body["run_id"]] = pdf_bytes
+                else:
+                    detail = body.get("detail", f"Could not process PDF (HTTP {code}).")
+                    errors.append(f"{uf.name}: {detail}")
+
+            progress_bar.progress(1.0, text="PDF processing complete.")
+            for err in errors:
+                st.error(err)
+            if completed_runs:
+                st.session_state.pdf_qa_active_runs = completed_runs
+                st.session_state.pdf_qa_report_cache = report_cache
+                st.rerun()
+
+    # Allow user to reopen one of their own previous PDF Q&A runs
+    past_runs = _get_json("/api/v1/pdf-qa/runs", token=session_token) or []
+    if past_runs:
+        run_options = {
+            f"{r['filename']} — {r['answered_count']}/{r['total_questions']} answered ({r['generated_at_utc'][:19]})": r["run_id"]
+            for r in past_runs
+        }
+        selected_run_label = st.selectbox(
+            "Previous PDF Q&A Runs (Your Account Only)",
+            ["(select a previous run)"] + list(run_options.keys()),
+            key=f"pdf_qa_history_{tenant_id}_{username}",
+        )
+        if selected_run_label != "(select a previous run)" and st.button(
+            "Load Selected PDF Run",
+            key=f"pdf_qa_load_run_{tenant_id}_{username}",
+        ):
+            target_run_id = run_options[selected_run_label]
+            loaded_run = _get_json(f"/api/v1/pdf-qa/runs/{target_run_id}", token=session_token)
+            if loaded_run:
+                st.session_state.pdf_qa_active_runs = [loaded_run]
+                cache_map = dict(st.session_state.get("pdf_qa_report_cache") or {})
+                pdf_bytes = _get_pdf_report_bytes(target_run_id, session_token)
+                if pdf_bytes:
+                    cache_map[target_run_id] = pdf_bytes
+                st.session_state.pdf_qa_report_cache = cache_map
+                st.rerun()
+
+    active_runs = st.session_state.get("pdf_qa_active_runs") or []
+    if not active_runs:
+        return
+
+    report_cache = dict(st.session_state.get("pdf_qa_report_cache") or {})
+    for run_idx, active_run in enumerate(active_runs):
+        st.divider()
+        st.subheader(f"Results: {active_run['filename']}")
+        reuse_note = (
+            "Duplicate document detected — reused previously extracted questions"
+            if active_run.get("duplicate_reused")
+            else f"Extracted via `{active_run.get('extraction_method', 'pypdf')}`"
+        )
+        st.caption(
+            f"Questions: **{active_run['total_questions']}** "
+            f"({active_run['answered_count']} answered, "
+            f"{active_run.get('pending_review_count', 0)} pending review, "
+            f"{active_run.get('blocked_count', 0)} blocked, "
+            f"{active_run.get('error_count', 0)} errors) | "
+            f"{reuse_note} | Generated: `{active_run['generated_at_utc']}`"
+        )
+
+        for warn in active_run.get("warnings") or []:
+            st.info(warn)
+
+        run_id = active_run["run_id"]
+        report_bytes = report_cache.get(run_id)
+        if report_bytes is None:
+            report_bytes = _get_pdf_report_bytes(run_id, session_token)
+            if report_bytes:
+                report_cache[run_id] = report_bytes
+                st.session_state.pdf_qa_report_cache = report_cache
+
+        if report_bytes:
+            st.download_button(
+                label="Download PDF",
+                data=report_bytes,
+                file_name=f"routewise_qa_report_{run_id}.pdf",
+                mime="application/pdf",
+                type="primary",
+                key=f"pdf_qa_download_{run_id}_{run_idx}",
+            )
+
+        items = active_run.get("items") or []
+        if not items:
+            st.warning("No questions were extracted from this PDF.")
+            continue
+
+        for item in items:
+            status = item.get("status", "answered")
+            with st.container(border=True):
+                st.markdown(f"**Q{item['index']}. {item['question']}**")
+                if status in ("blocked", "error"):
+                    st.error(item["answer"])
+                elif status == "pending_review":
+                    st.warning(item["answer"])
+                else:
+                    st.markdown(item["answer"])
+
+                if item.get("data_freshness"):
+                    st.caption(f"Freshness: {item['data_freshness']}")
+
+                citations = item.get("citations") or []
+                if citations:
+                    _render_citations_only({"citations": citations})
+
+
 def _render_chat_panel(
     tenant_id: str,
     username: str,
@@ -1079,14 +1314,23 @@ def main() -> None:
     )
 
     if not dev_mode:
-        _render_chat_panel(
-            tenant_id=tenant_id,
-            username=username,
-            session_token=session_token,
-            use_streaming=use_streaming,
-            bypass_cache=bypass_cache,
-            dev_mode=False,
-        )
+        user_tab_chat, user_tab_pdf = st.tabs(["Ask a Question", "Upload Questions PDF"])
+        with user_tab_chat:
+            _render_chat_panel(
+                tenant_id=tenant_id,
+                username=username,
+                session_token=session_token,
+                use_streaming=use_streaming,
+                bypass_cache=bypass_cache,
+                dev_mode=False,
+            )
+        with user_tab_pdf:
+            _render_pdf_qa_panel(
+                tenant_id=tenant_id,
+                username=username,
+                session_token=session_token,
+                bypass_cache=bypass_cache,
+            )
     else:
         reviews = _get_json("/api/v1/reviews", token=session_token) or []
         pending_reviews = [r for r in reviews if r.get("status") == "PENDING_REVIEW"]
@@ -1110,14 +1354,23 @@ def main() -> None:
                 f"Organization: `{tenant_id}` | Authenticated User: `{username}` | "
                 f"Conversation: `{st.session_state.conversation_id or 'new'}`"
             )
-            _render_chat_panel(
-                tenant_id=tenant_id,
-                username=username,
-                session_token=session_token,
-                use_streaming=use_streaming,
-                bypass_cache=bypass_cache,
-                dev_mode=True,
-            )
+            admin_sub_chat, admin_sub_pdf = st.tabs(["Ask a Question", "Upload Questions PDF"])
+            with admin_sub_chat:
+                _render_chat_panel(
+                    tenant_id=tenant_id,
+                    username=username,
+                    session_token=session_token,
+                    use_streaming=use_streaming,
+                    bypass_cache=bypass_cache,
+                    dev_mode=True,
+                )
+            with admin_sub_pdf:
+                _render_pdf_qa_panel(
+                    tenant_id=tenant_id,
+                    username=username,
+                    session_token=session_token,
+                    bypass_cache=bypass_cache,
+                )
 
         with tab_shipments:
             st.caption(

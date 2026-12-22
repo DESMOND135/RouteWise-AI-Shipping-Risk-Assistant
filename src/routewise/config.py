@@ -78,6 +78,15 @@ class Settings(BaseSettings):
     enable_paddle_ocr: bool = False
     enable_vlm_extraction: bool = False
 
+    # PDF-based Question Answering & Report Generation
+    pdf_upload_max_files: int = Field(default=5, ge=1, le=20)
+    pdf_upload_max_mb: int = Field(default=20, ge=1, le=100)
+    pdf_upload_max_total_mb: int = Field(default=100, ge=1, le=500)
+    pdf_upload_max_pages: int = Field(default=100, ge=1, le=500)
+    pdf_qa_max_questions: int = Field(default=100, ge=1, le=200)
+    pdf_qa_max_concurrency: int = Field(default=3, ge=1, le=10)
+    pdf_qa_enable_ocr_fallback: bool = True
+
     # Semantic Cache (default: persistent database table with source-aware tiered TTLs)
     # - Compliance-SOP-only answers: 90 days (invalidated on PDF SHA-256 change)
     # - Shipment-status answers: 15 minutes (also invalidated immediately by DB trigger)

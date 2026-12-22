@@ -205,3 +205,66 @@ class LoginResponse(BaseModel):
         "DEMO AUTHENTICATION: Signed HS256 JWT session for demo user isolation; "
         "not a full enterprise IAM/SSO deployment."
     )
+
+
+class PdfQaItem(BaseModel):
+    index: int
+    question: str
+    answer: str
+    status: Literal["answered", "blocked", "pending_review", "error"] = "answered"
+    citations: list[Citation] = Field(default_factory=list)
+    cache_status: str = "MISS"
+    cache_similarity: float | None = None
+    data_freshness: str = ""
+    tools_used: list[str] = Field(default_factory=list)
+    guardrail_flags: list[str] = Field(default_factory=list)
+    hitl_review_id: str | None = None
+    latency_ms: float = 0.0
+    error: str = ""
+
+
+class PdfQaRunResponse(BaseModel):
+    run_id: str
+    doc_id: str
+    filename: str
+    sha256_hash: str
+    file_size_bytes: int
+    page_count: int
+    extraction_method: str
+    duplicate_reused: bool = False
+    total_questions: int
+    answered_count: int
+    blocked_count: int = 0
+    pending_review_count: int = 0
+    error_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    items: list[PdfQaItem] = Field(default_factory=list)
+    generated_at_utc: str
+    report_download_path: str
+    notice: str = (
+        "DATA NOTICE: Uploaded question PDFs are NEVER automatically indexed as compliance "
+        "knowledge. Answers use clearly labelled fictional dairy shipment records, sample "
+        "compliance documents, and mock external feeds where live providers are not configured."
+    )
+
+
+class PdfQaRunSummary(BaseModel):
+    run_id: str
+    doc_id: str
+    filename: str
+    sha256_hash: str
+    extraction_method: str
+    duplicate_reused: bool = False
+    total_questions: int
+    answered_count: int
+    generated_at_utc: str
+    report_download_path: str
+
+
+class PdfQaBatchResponse(BaseModel):
+    total_files: int
+    total_bytes: int
+    total_questions: int
+    total_answered: int
+    generated_at_utc: str
+    runs: list[PdfQaRunResponse] = Field(default_factory=list)

@@ -26,6 +26,11 @@ logs/*
 !logs/routewise.log.example
 local_credentials/
 .routewise_local/
+reference/
+uploads/
+generated_reports/
+routewise_qa_report_*.pdf
+benchmark_results/
 *.db
 *.sqlite3
 *.sqlite3-journal

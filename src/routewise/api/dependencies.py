@@ -17,6 +17,8 @@ from routewise.observability.event_logger import ApplicationEventLogger
 from routewise.observability.logging_config import configure_logging, get_logger
 from routewise.observability.metrics import GrafanaCloudMetricsPusher
 from routewise.observability.tracing import configure_langsmith
+from routewise.pdf_qa.processor import PdfQaProcessor
+from routewise.pdf_qa.repository import PdfQaRepository
 from routewise.rag.embeddings import BaseEmbedder, build_embedder
 from routewise.rag.ingestion import (
     ingest_compliance_documents,
@@ -55,6 +57,8 @@ class AppContainer:
     checkpointer: CheckpointerManager
     circuit_breakers: CircuitBreakerRegistry
     traffic_controller: TrafficController
+    pdf_qa_repo: PdfQaRepository
+    pdf_qa_processor: PdfQaProcessor
 
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
@@ -148,6 +152,12 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
     )
 
     metrics_pusher = GrafanaCloudMetricsPusher(cfg)
+    pdf_qa_repo = PdfQaRepository(db=db)
+    pdf_qa_processor = PdfQaProcessor(
+        settings=cfg,
+        orchestrator=orchestrator,
+        repository=pdf_qa_repo,
+    )
 
     return AppContainer(
         settings=cfg,
@@ -168,4 +178,6 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         checkpointer=checkpointer,
         circuit_breakers=circuit_breakers,
         traffic_controller=traffic_controller,
+        pdf_qa_repo=pdf_qa_repo,
+        pdf_qa_processor=pdf_qa_processor,
     )

@@ -192,6 +192,42 @@ CREATE INDEX IF NOT EXISTS idx_app_logs_type_time
 CREATE INDEX IF NOT EXISTS idx_app_logs_expires_at
     ON application_logs (expires_at_epoch);
 
+CREATE TABLE IF NOT EXISTS uploaded_question_documents (
+    doc_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    extraction_method TEXT NOT NULL DEFAULT 'pypdf',
+    extracted_questions_json TEXT NOT NULL DEFAULT '[]',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    last_used_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (tenant_id, user_id, sha256_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_uploaded_qdocs_owner_hash
+    ON uploaded_question_documents (tenant_id, user_id, sha256_hash);
+
+CREATE TABLE IF NOT EXISTS pdf_qa_runs (
+    run_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    extraction_method TEXT NOT NULL DEFAULT 'pypdf',
+    duplicate_reused INTEGER NOT NULL DEFAULT 0,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_pdf_qa_runs_owner
+    ON pdf_qa_runs (tenant_id, user_id, created_at DESC);
+
 CREATE TRIGGER IF NOT EXISTS trg_shipments_cache_inv_del
 AFTER DELETE ON shipments
 FOR EACH ROW
@@ -428,6 +464,42 @@ CREATE INDEX IF NOT EXISTS idx_app_logs_severity_time
     ON application_logs (severity, event_time DESC);
 CREATE INDEX IF NOT EXISTS idx_app_logs_expires_at
     ON application_logs (expires_at);
+
+CREATE TABLE IF NOT EXISTS uploaded_question_documents (
+    doc_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    extraction_method TEXT NOT NULL DEFAULT 'pypdf',
+    extracted_questions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    warnings_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, user_id, sha256_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_uploaded_qdocs_owner_hash
+    ON uploaded_question_documents (tenant_id, user_id, sha256_hash);
+
+CREATE TABLE IF NOT EXISTS pdf_qa_runs (
+    run_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    extraction_method TEXT NOT NULL DEFAULT 'pypdf',
+    duplicate_reused BOOLEAN NOT NULL DEFAULT FALSE,
+    warnings_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pdf_qa_runs_owner
+    ON pdf_qa_runs (tenant_id, user_id, created_at DESC);
 
 CREATE OR REPLACE FUNCTION fn_invalidate_semantic_cache_on_shipment_change()
 RETURNS TRIGGER AS $$

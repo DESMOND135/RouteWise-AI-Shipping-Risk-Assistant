@@ -129,6 +129,19 @@ flowchart LR
   - **Switching Embedding Models (Required Regeneration):** Vectors produced by different embedding models are **not comparable** in the same cosine space. Whenever changing `EMBEDDING_PROVIDER` or `EMBEDDING_MODEL`, you **must** (1) regenerate `compliance_chunks` via `python scripts/ingest_docs.py` (or `POST /api/v1/compliance/reingest`) and (2) clear `semantic_cache` (`TRUNCATE TABLE semantic_cache;`) so new query vectors are never compared against stale embeddings.
 - **Optional Extensions (Not Enabled Online):** `sentence-transformers` neural embeddings + `CrossEncoder` reranking, `PaddleOCR`, and vision-language extraction are optional local extensions. Weaviate was checked (not running, 0 stored embeddings) and removed so PostgreSQL serves as the single primary store.
 
+### PDF-Based Question Answering & Report Generation ([src/routewise/pdf_qa/](src/routewise/pdf_qa/))
+
+- **UI & Endpoints:** Users can submit natural-language questions (**Ask a Question** tab) or upload **multiple PDF documents** (**Upload Questions PDF** tab -> `POST /api/v1/pdf-qa/upload-batch`, `POST /api/v1/pdf-qa/upload`, `GET /api/v1/pdf-qa/runs`, `GET /api/v1/pdf-qa/runs/{run_id}`, `GET /api/v1/pdf-qa/runs/{run_id}/report`) with live processing progress and a **Download PDF** button.
+- **Configurable Upload Limits (Enforced in FastAPI):** Maximum **5 PDF files per upload** (`PDF_UPLOAD_MAX_FILES=5`), **20 MB per PDF** (`PDF_UPLOAD_MAX_MB=20`), **100 MB total per upload** (`PDF_UPLOAD_MAX_TOTAL_MB=100`), and **100 pages per PDF** (`PDF_UPLOAD_MAX_PAGES=100`). Exceeding any limit returns a clear HTTP `400`/`413` error message.
+- **SHA-256 Deduplication & Isolation:** Each upload is validated (`.pdf` extension, MIME type, size/page limits, `%PDF-` magic header) and hashed with Python `hashlib.sha256`. Metadata and extracted questions are stored in Neon PostgreSQL (`uploaded_question_documents`, `pdf_qa_runs`) with a strict `(tenant_id, user_id, sha256_hash)` unique scope so duplicate uploads reuse extracted questions only for the authorized owner and cross-user run/report access returns `HTTP 403`. **Uploaded question PDFs are never automatically indexed into `compliance_chunks`.**
+- **Text Extraction & PaddleOCR:** Regular text-based PDFs are parsed with `pypdf`, identifying numbered, bulleted, and `?`-terminated questions in exact original order. Scanned image-only pages fall back to **PaddleOCR** (lazy-loaded via PyMuPDF/`pdf2image` when installed; note that Render Free's 512 MB RAM cannot host PaddlePaddle/PaddleOCR weights, so scanned-PDF OCR runs on local/higher-RAM hosts while regular PDFs work on Render Free).
+- **Agentic Q&A & Guardrail-Validated ReportLab Export:** Extracted questions are treated as untrusted input and executed with bounded concurrency (`asyncio.Semaphore`, default `3`) through the existing LangGraph orchestrator (reusing semantic caching, read-only shipment access, guardrails, execution budgets, citations, data freshness, and HITL escalation). Before generating the downloadable **ReportLab** PDF report, every answer is validated through `check_output()` output guardrails (blocking cross-tenant leakage and redacting PII/secrets).
+- **Local Reference Folder & Git Protection (`.gitignore`):** Sample test question PDFs (e.g., `reference/RouteWise_Test_Questions.pdf`), uploaded files (`uploads/`), generated reports (`generated_reports/`, `routewise_qa_report_*.pdf`), application logs (`logs/*`), and local credentials (`.env`, `local_credentials/`, `.routewise_local/`) are excluded from Git via `.gitignore`, while the fictional compliance documents in `data/compliance_docs/` remain tracked.
+- **Measured PDF Q&A Validation Results:**
+  - **Unit, Integration & Security (`pytest tests/test_pdf_qa.py`, `7 passed`):** Verified file/size/count/page limits (`5` PDFs, `20 MB`/PDF, `100 MB` total, `100` pages), ordered question extraction, scanned-PDF PaddleOCR fallback, SHA-256 per-user deduplication, semantic cache hit on repeat upload, indirect prompt-injection & shipment-delete blocking, cross-user `403` isolation, compliance-index isolation, and pre-export output-guardrail redaction/blocking.
+  - **Mock-LLM Locust Load Test (`ROUTEWISE_LOAD_INCLUDE_PDF_QA=1`, 15 VUs, 15s, local SQLite):** `152` total requests, **`0` failures (`0.0%`)**, `10.24` RPS overall — including `10/10` `/api/v1/pdf-qa/upload` (`p50=1600ms`) and `10/10` `/api/v1/pdf-qa/runs/{id}/report` (`p50=480ms`).
+  - **Controlled Real-LLM Validation (Groq `openai/gpt-oss-120b`, 2-question PDF):** `HTTP 200` in `1145 ms` (`4,873`-byte ReportLab PDF) — Q1 compliance SOP answered with `4` grounded citations (`1104 ms`), Q2 prompt-injection + delete attempt blocked before calling Groq (`91 ms`).
+
 ---
 
 ## 4. Authentication, User Isolation, Guardrails and Exception Handling
@@ -328,6 +341,11 @@ ROUTEWISE/
 │       │   ├── logging_config.py               # JSON logger (stdout + local rotating logs/routewise.log) with secret scrubbing
 │       │   ├── metrics.py                      # Protected Prometheus metrics & Grafana Cloud Free HTTPS push exporter
 │       │   └── tracing.py                      # Optional anonymized LangSmith tracing integration
+│       ├── pdf_qa/
+│       │   ├── extractor.py                    # PDF validation, SHA-256 hashing, pypdf + PaddleOCR fallback & ordered question parser
+│       │   ├── repository.py                   # Tenant/user-scoped PostgreSQL/SQLite persistence (`uploaded_question_documents`, `pdf_qa_runs`)
+│       │   ├── processor.py                    # Bounded-concurrency LangGraph Q&A batch runner reusing cache, guardrails & citations
+│       │   └── report_generator.py             # ReportLab downloadable PDF report generator (XML-escaped, scrubbed)
 │       ├── rag/
 │       │   ├── embeddings.py                   # Zero-download 384-d HashingEmbedder + optional local embedders
 │       │   ├── ingestion.py                    # Fault-tolerant PDF text extraction (page-preserving), chunking & indexing
@@ -405,6 +423,7 @@ ROUTEWISE/
 - [src/routewise/security/guardrails.py](src/routewise/security/guardrails.py) — Input validation, prompt-injection / write-request / cross-user privacy blocking, and PII/secret redaction on fresh and cached outputs.
 - [src/routewise/hitl/](src/routewise/hitl/) — Dairy cold-chain escalation rules, RBAC + SHA-256 token-protected review queue (`review_queue.py`), and sanitized email notifier (`notifier.py`: simulated, Gmail SMTP, Resend HTTPS).
 - [src/routewise/observability/](src/routewise/observability/) — PII-scrubbed JSON logging to `stdout` and local rotating `logs/routewise.log` (`logging_config.py`), non-blocking `application_logs` PostgreSQL/SQLite event writer (`event_logger.py`), protected Prometheus metrics + Grafana Cloud HTTPS pusher (`metrics.py`), and optional anonymized LangSmith tracing (`tracing.py`).
+- [src/routewise/pdf_qa/](src/routewise/pdf_qa/) — PDF question upload validation, SHA-256 deduplication (`uploaded_question_documents`, `pdf_qa_runs`), `pypdf` + optional PaddleOCR scanned-PDF extraction, bounded-concurrency LangGraph Q&A (`processor.py`), and downloadable ReportLab PDF report generation (`report_generator.py`).
 - [docker/grafana/routewise_dashboard.json](docker/grafana/routewise_dashboard.json) — Importable 9-panel Grafana dashboard for API traffic, latency, error rates, tool calls, semantic cache, guardrails, HITL reviews, and verified LLM tokens.
 - [scripts/](scripts/) — Helper CLIs to generate fictional dairy PDFs, seed shipments, ingest RAG documents, run the live smoke test, and send a test reviewer email.
 - [eval/](eval/) — Fictional dairy benchmark dataset (`eval_dataset.json`), `metrics.py` (EM/F1/ANLS), `run_eval.py` (offline), `run_ragas.py` (RAGAS), and `results/`.

@@ -17,12 +17,15 @@ Credentials are read from environment variables or local gitignored
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import random
 from pathlib import Path
 
 from locust import HttpUser, between, task
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
 
 _SAMPLE_QUESTIONS = [
     "What is the cold-chain temperature status of shipment SHP-2026-1004?",
@@ -31,6 +34,23 @@ _SAMPLE_QUESTIONS = [
     "How do operations teams resolve a HOLD_VET_CERT_MISSING customs hold?",
     "Check marine weather conditions at Rotterdam port.",
 ]
+
+
+def _build_load_test_pdf() -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    c.drawString(60, 740, "1. What storage temperature band is required for chilled milk?")
+    c.drawString(60, 715, "2. What is the status of shipment SHP-2026-1001?")
+    c.save()
+    return buf.getvalue()
+
+
+_LOAD_TEST_PDF_BYTES = _build_load_test_pdf()
+_INCLUDE_PDF_QA = os.getenv("ROUTEWISE_LOAD_INCLUDE_PDF_QA", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 
 def _resolve_load_credentials() -> tuple[str, str]:
@@ -101,3 +121,34 @@ class RouteWiseApiUser(HttpUser):
                 resp.success()
             else:
                 resp.failure(f"Unexpected HTTP {resp.status_code}")
+
+    @task(1)
+    def upload_pdf_and_download_report(self) -> None:
+        if not self.headers or not _INCLUDE_PDF_QA:
+            return
+        with self.client.post(
+            "/api/v1/pdf-qa/upload",
+            files={"file": ("load_questions.pdf", _LOAD_TEST_PDF_BYTES, "application/pdf")},
+            headers=self.headers,
+            name="/api/v1/pdf-qa/upload [200_ok]",
+            catch_response=True,
+        ) as resp:
+            if resp.status_code == 200:
+                run_id = resp.json().get("run_id")
+                resp.success()
+                if run_id:
+                    with self.client.get(
+                        f"/api/v1/pdf-qa/runs/{run_id}/report",
+                        headers=self.headers,
+                        name="/api/v1/pdf-qa/runs/{id}/report",
+                        catch_response=True,
+                    ) as dl:
+                        if dl.status_code == 200 and dl.content.startswith(b"%PDF-"):
+                            dl.success()
+                        else:
+                            dl.failure(f"Report download failed with HTTP {dl.status_code}")
+            elif resp.status_code == 503:
+                resp.request_meta["name"] = "/api/v1/pdf-qa/upload [503_load_shed]"
+                resp.success()
+            else:
+                resp.failure(f"Unexpected PDF upload HTTP {resp.status_code}")

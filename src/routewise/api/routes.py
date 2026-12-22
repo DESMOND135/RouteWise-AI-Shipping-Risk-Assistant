@@ -26,7 +26,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -46,6 +46,9 @@ from routewise.observability.metrics import (
     record_load_shed,
     render_prometheus_text,
 )
+from routewise.pdf_qa.extractor import PdfExtractionError, PdfValidationError
+from routewise.pdf_qa.report_generator import generate_qa_pdf_report
+from routewise.pdf_qa.repository import PdfQaAccessError
 from routewise.schemas import (
     AuthUserResponse,
     ChatRequest,
@@ -60,6 +63,9 @@ from routewise.schemas import (
     HitlReviewStatusPublic,
     LoginRequest,
     LoginResponse,
+    PdfQaBatchResponse,
+    PdfQaRunResponse,
+    PdfQaRunSummary,
     ShipmentInvalidateResponse,
 )
 from routewise.security.guardrails import validate_identifier
@@ -971,5 +977,189 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             "expired_logs_removed": removed,
             "retention_days": c.event_logger.retention_days,
         }
+
+    # ------------------------------------------------------------------
+    # PDF-Based Question Answering & Downloadable PDF Report Endpoints
+    # ------------------------------------------------------------------
+    @app.post(
+        "/api/v1/pdf-qa/upload",
+        response_model=PdfQaRunResponse,
+        tags=["pdf-qa"],
+    )
+    async def upload_questions_pdf(
+        request: Request,
+        file: UploadFile = File(...),
+        bypass_cache: bool = Form(default=False),
+    ) -> PdfQaRunResponse:
+        """Upload a PDF containing questions, deduplicate by SHA-256 per user, and answer via LangGraph."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+
+        # Read up to max_mb + 1 byte to reject oversized uploads cleanly before buffering huge payloads
+        max_bytes = max(1, int(c.settings.pdf_upload_max_mb)) * 1024 * 1024
+        file_bytes = await file.read(max_bytes + 1)
+        if len(file_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds the maximum allowed size of {c.settings.pdf_upload_max_mb} MB.",
+            )
+
+        try:
+            async with c.traffic_controller.admit("/api/v1/pdf-qa/upload"):
+                return await c.pdf_qa_processor.process_pdf(
+                    filename=file.filename,
+                    content_type=file.content_type,
+                    file_bytes=file_bytes,
+                    tenant_id=t_id,
+                    user_id=u_id,
+                    bypass_cache=bypass_cache,
+                )
+        except LoadShedError as exc:
+            record_load_shed(exc.reason)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except PdfValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PdfExtractionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/pdf-qa/upload-batch",
+        response_model=PdfQaBatchResponse,
+        tags=["pdf-qa"],
+    )
+    async def upload_questions_pdf_batch(
+        request: Request,
+        files: list[UploadFile] = File(...),
+        bypass_cache: bool = Form(default=False),
+    ) -> PdfQaBatchResponse:
+        """Upload up to `pdf_upload_max_files` PDFs, enforcing per-file, total-size, and page limits."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+
+        if not files:
+            raise HTTPException(status_code=400, detail="Please upload at least one PDF file.")
+
+        max_files = int(c.settings.pdf_upload_max_files)
+        if len(files) > max_files:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Too many files uploaded ({len(files)}). "
+                    f"Maximum allowed is {max_files} PDF files per upload."
+                ),
+            )
+
+        max_file_bytes = max(1, int(c.settings.pdf_upload_max_mb)) * 1024 * 1024
+        max_total_bytes = max(1, int(c.settings.pdf_upload_max_total_mb)) * 1024 * 1024
+
+        buffered: list[tuple[str | None, str | None, bytes]] = []
+        total_bytes = 0
+        for upload in files:
+            data = await upload.read(max_file_bytes + 1)
+            if len(data) > max_file_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"File '{upload.filename or 'unknown.pdf'}' exceeds the maximum "
+                        f"allowed size of {c.settings.pdf_upload_max_mb} MB per PDF."
+                    ),
+                )
+            total_bytes += len(data)
+            if total_bytes > max_total_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Total upload size exceeds the maximum allowed limit of "
+                        f"{c.settings.pdf_upload_max_total_mb} MB per upload."
+                    ),
+                )
+            buffered.append((upload.filename, upload.content_type, data))
+
+        runs: list[PdfQaRunResponse] = []
+        try:
+            async with c.traffic_controller.admit("/api/v1/pdf-qa/upload-batch"):
+                for fname, ctype, payload in buffered:
+                    run = await c.pdf_qa_processor.process_pdf(
+                        filename=fname,
+                        content_type=ctype,
+                        file_bytes=payload,
+                        tenant_id=t_id,
+                        user_id=u_id,
+                        bypass_cache=bypass_cache,
+                    )
+                    runs.append(run)
+        except LoadShedError as exc:
+            record_load_shed(exc.reason)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except PdfValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PdfExtractionError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        return PdfQaBatchResponse(
+            total_files=len(runs),
+            total_bytes=total_bytes,
+            total_questions=sum(r.total_questions for r in runs),
+            total_answered=sum(r.answered_count for r in runs),
+            generated_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            runs=runs,
+        )
+
+    @app.get(
+        "/api/v1/pdf-qa/runs",
+        response_model=list[PdfQaRunSummary],
+        tags=["pdf-qa"],
+    )
+    async def list_pdf_qa_runs(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> list[PdfQaRunSummary]:
+        """List recent PDF Q&A runs owned strictly by the authenticated user."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        return await asyncio.to_thread(c.pdf_qa_repo.list_runs, t_id, u_id, limit)
+
+    @app.get(
+        "/api/v1/pdf-qa/runs/{run_id}",
+        response_model=PdfQaRunResponse,
+        tags=["pdf-qa"],
+    )
+    async def get_pdf_qa_run(run_id: str, request: Request) -> PdfQaRunResponse:
+        """Retrieve a specific PDF Q&A run (strictly owner-scoped; 403 on cross-user access)."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        r_id = validate_identifier(run_id, "run_id")
+        try:
+            run = await asyncio.to_thread(c.pdf_qa_repo.get_run, r_id, t_id, u_id)
+        except PdfQaAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if run is None:
+            raise HTTPException(status_code=404, detail="PDF Q&A run not found.")
+        return run
+
+    @app.get(
+        "/api/v1/pdf-qa/runs/{run_id}/report",
+        tags=["pdf-qa"],
+    )
+    async def download_pdf_qa_report(run_id: str, request: Request) -> Response:
+        """Generate and return a downloadable ReportLab PDF report for an authorized Q&A run."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        r_id = validate_identifier(run_id, "run_id")
+        try:
+            run = await asyncio.to_thread(c.pdf_qa_repo.get_run, r_id, t_id, u_id)
+        except PdfQaAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if run is None:
+            raise HTTPException(status_code=404, detail="PDF Q&A run not found.")
+
+        pdf_bytes = await asyncio.to_thread(generate_qa_pdf_report, run, t_id, u_id)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="routewise_qa_report_{r_id}.pdf"'
+            },
+        )
 
     return app
