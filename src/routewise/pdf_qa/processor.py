@@ -187,13 +187,12 @@ class PdfQaProcessor:
                         latency_ms=resp.latency_ms,
                     )
 
-                # HITL review required: never expose unapproved draft answer
+                # HITL review required: never expose unapproved draft answer; use plain business wording
                 if resp.hitl.requires_review and resp.hitl.review_id:
                     reasons_str = "; ".join(resp.hitl.reasons) if resp.hitl.reasons else "risk policy"
                     pending_msg = (
-                        f"Pending Human Review ({resp.hitl.review_id}): This question triggered "
-                        f"human compliance review ({reasons_str}). The answer will be released "
-                        "after an authorized reviewer approves it."
+                        f"This answer requires human review before release ({reasons_str}). "
+                        "A reviewer must approve it before it can be shared."
                     )
                     return PdfQaItem(
                         index=idx_1based,

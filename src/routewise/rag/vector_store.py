@@ -253,6 +253,28 @@ class PostgresHybridVectorStore(DocumentStore):
     def _format_pgvector(vec: list[float]) -> str:
         return "[" + ",".join(f"{float(v):.7f}" for v in vec) + "]"
 
+    @staticmethod
+    def _build_or_tsquery(query_text: str) -> str:
+        """Build a safe PostgreSQL OR tsquery so natural-language questions match relevant chunks."""
+        stopwords = {
+            "the", "and", "for", "with", "from", "that", "this", "what", "which",
+            "when", "where", "how", "does", "are", "can", "could", "should", "would",
+            "you", "our", "your", "about", "into", "under", "have", "has", "been",
+            "please", "tell", "give", "show", "need", "required", "apply", "any",
+        }
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for tok in re.findall(r"[a-z0-9]+", (query_text or "").lower()):
+            if len(tok) < 2 or tok in stopwords or tok in seen:
+                continue
+            seen.add(tok)
+            tokens.append(tok)
+            if len(tokens) >= 16:
+                break
+        if not tokens:
+            tokens = [t for t in re.findall(r"[a-z0-9]+", (query_text or "").lower()) if len(t) >= 2][:8]
+        return " | ".join(tokens)
+
     def _use_pgvector(self, vec_dim: int) -> bool:
         return bool(
             self.db.backend == "postgresql"
@@ -373,33 +395,38 @@ class PostgresHybridVectorStore(DocumentStore):
                 clauses.append("LOWER(COALESCE(metadata_json ->> %s, '')) = LOWER(%s)")
                 filter_params.extend([str(k), str(v)])
 
+        or_tsquery = self._build_or_tsquery(query_text)
+        tsq_expr = "to_tsquery('english', %s)" if or_tsquery else "plainto_tsquery('english', %s)"
+        tsq_param = or_tsquery or query_text
+
         where_sql = " AND ".join(clauses)
         sql = f"""
         SELECT
             chunk_id, document_name, page_number, chunk_index, text, metadata_json,
             GREATEST(0.0, LEAST(1.0, 1.0 - (embedding <=> %s::vector))) AS dense_score,
-            ts_rank_cd(text_search, plainto_tsquery('english', %s)) AS fts_raw
+            ts_rank_cd(text_search, {tsq_expr}) AS fts_raw
         FROM compliance_chunks
         WHERE {where_sql}
         ORDER BY (
             %s * GREATEST(0.0, LEAST(1.0, 1.0 - (embedding <=> %s::vector)))
-            + %s * (ts_rank_cd(text_search, plainto_tsquery('english', %s))
-                    / (ts_rank_cd(text_search, plainto_tsquery('english', %s)) + 0.25))
+            + %s * (ts_rank_cd(text_search, {tsq_expr})
+                    / (ts_rank_cd(text_search, {tsq_expr}) + 0.10))
         ) DESC
         LIMIT %s
         """
-        params: list[Any] = [vec_str, query_text]
+        params: list[Any] = [vec_str, tsq_param]
         params.extend(filter_params)
-        params.extend([alpha, vec_str, 1.0 - alpha, query_text, query_text, max(1, int(top_k))])
+        params.extend([alpha, vec_str, 1.0 - alpha, tsq_param, tsq_param, max(1, int(top_k))])
 
         with self.db.write_connection() as conn:
             rows = self.db.execute_fetchall(conn, sql, tuple(params))
 
+        max_fts = max((float(r.get("fts_raw") or 0.0) for r in rows), default=0.0)
         hits: list[SearchHit] = []
         for r in rows:
             dense = float(r.get("dense_score") or 0.0)
             fts_raw = float(r.get("fts_raw") or 0.0)
-            lex = fts_raw / (fts_raw + 0.25) if fts_raw > 0 else 0.0
+            lex = (fts_raw / max_fts) if (max_fts > 0.0 and fts_raw > 0.0) else 0.0
             hyb = alpha * dense + (1.0 - alpha) * lex
             raw_meta = r.get("metadata_json")
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})

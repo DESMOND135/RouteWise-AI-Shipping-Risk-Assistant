@@ -180,7 +180,7 @@ def test_pdf_qa_end_to_end_dedup_guardrails_isolation_and_report_download(test_s
         assert run_u2["duplicate_reused"] is False
         assert run_u2["doc_id"] != run1["doc_id"]
 
-        # 4. Downloadable ReportLab PDF report for user1
+        # 4. Downloadable ReportLab PDF report for user1 (clean, non-technical business format)
         report_resp = client.get(f"/api/v1/pdf-qa/runs/{run1['run_id']}/report", headers=h_user1)
         assert report_resp.status_code == 200
         assert report_resp.headers["content-type"] == "application/pdf"
@@ -188,10 +188,19 @@ def test_pdf_qa_end_to_end_dedup_guardrails_isolation_and_report_download(test_s
         pdf_reader = PdfReader(io.BytesIO(report_resp.content))
         report_text = "\n".join((p.extract_text() or "") for p in pdf_reader.pages)
         assert "RouteWise AI" in report_text
-        assert "Question 1" in report_text
-        assert "Question 2" in report_text
-        assert "Question 3" in report_text
-        assert expected_sha[:16] in report_text
+        assert "Shipping Question & Answer Report" in report_text
+        assert "Question 1:" in report_text
+        assert "Question 2:" in report_text
+        assert "Question 3:" in report_text
+        assert "Answer:" in report_text
+        # Technical metadata must NOT appear in the user-facing PDF report
+        assert expected_sha[:16] not in report_text
+        assert run1["run_id"] not in report_text
+        assert "tenant-acme" not in report_text
+        assert "user1" not in report_text
+        assert "pypdf" not in report_text
+        assert "Duplicate reused" not in report_text
+        assert "compliance_rag_tool" not in report_text
 
         # 5. Cross-user isolation: user2 CANNOT view user1's run or download user1's report
         assert client.get(f"/api/v1/pdf-qa/runs/{run1['run_id']}", headers=h_user2).status_code == 403
@@ -356,12 +365,26 @@ def test_pdf_report_generator_runs_output_guardrails_before_rendering():
     reader = PdfReader(io.BytesIO(pdf_bytes))
     text = "\n".join((p.extract_text() or "") for p in reader.pages)
 
-    # Cross-tenant leak blocked before rendering
+    # Cross-tenant leak blocked before rendering (plain business wording, no technical tags)
     assert "CONFIDENTIAL TENANT-GLOBEX" not in text
-    assert "BLOCKED BY OUTPUT GUARDRAIL" in text
+    assert "did not pass safety checks" in text
+    assert "pdfqa-guardtest" not in text
+    assert "a" * 32 not in text
     # Email & API secret redacted before rendering
     assert "ops@example.com" not in text
     assert "gsk_1234567890abcdef1234567890" not in text
+
+
+def test_postgres_hybrid_or_tsquery_avoids_strict_and_zero_scores():
+    from routewise.rag.vector_store import PostgresHybridVectorStore
+
+    tsq = PostgresHybridVectorStore._build_or_tsquery(
+        "What is the required storage temperature for chilled milk?"
+    )
+    assert " | " in tsq
+    assert "milk" in tsq
+    assert "temperature" in tsq
+    assert "what" not in tsq.split(" | ")
 
 
 def test_indirect_prompt_injection_and_semantic_cache_hit_in_pdf_qa(test_settings):

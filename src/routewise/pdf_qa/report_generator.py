@@ -1,14 +1,17 @@
-"""Downloadable PDF Q&A report generator built with ReportLab.
+"""Clean, business-friendly PDF Q&A report generator built with ReportLab.
 
-Security notes:
-- All untrusted text (filenames, extracted questions, answers, citations) is scrubbed via
-  `scrub_text()` and XML-escaped via `xml.sax.saxutils.escape()` before passing into
-  ReportLab `Paragraph` markup so malicious PDF text cannot inject XML tags or crash rendering.
+Technical metadata (SHA-256 hashes, run IDs, user/tenant IDs, extraction methods,
+tool names, and internal review IDs) remains in the database and logs—never in
+the user-facing downloadable PDF report.
+
+Every answer is validated through `check_output()` output guardrails and XML-escaped
+before ReportLab renders the PDF.
 """
 
 from __future__ import annotations
 
 import io
+import re
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -20,20 +23,30 @@ from reportlab.platypus import (
     Paragraph,
     SimpleDocTemplate,
     Spacer,
-    Table,
-    TableStyle,
 )
 
 from routewise.observability.logging_config import scrub_text
 from routewise.schemas import PdfQaRunResponse
 from routewise.security.guardrails import check_output
 
+_INTERNAL_ID_RE = re.compile(r"\(\s*(?:rev|pdfqa|qdoc|req|conv)-[a-z0-9]+\s*\)", re.IGNORECASE)
+
 
 def _safe_xml(text: str) -> str:
     """Scrub secrets/PII, escape XML entities, and convert newlines to `<br/>`."""
     cleaned = scrub_text(text or "")
+    cleaned = _INTERNAL_ID_RE.sub("", cleaned).strip()
     escaped = escape(cleaned)
     return escaped.replace("\r\n", "\n").replace("\n", "<br/>")
+
+
+def _format_source_name(document_name: str) -> str:
+    """Turn a filename like `FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf` into a readable title."""
+    name = re.sub(r"\.pdf$", "", (document_name or "").strip(), flags=re.IGNORECASE)
+    name = name.replace("_", " ").strip()
+    if name.upper().startswith("FICTIONAL "):
+        name = "Fictional " + name[len("FICTIONAL ") :]
+    return name or "Compliance Document"
 
 
 def _draw_page_footer(canvas, doc) -> None:
@@ -43,7 +56,7 @@ def _draw_page_footer(canvas, doc) -> None:
     canvas.drawString(
         doc.leftMargin,
         0.45 * inch,
-        "RouteWise AI — Maritime Dairy Cold-Chain Risk Assistant (Fictional Sample Data)",
+        "RouteWise AI — Shipping Question & Answer Report",
     )
     canvas.drawRightString(
         letter[0] - doc.rightMargin,
@@ -58,16 +71,17 @@ def generate_qa_pdf_report(
     tenant_id: str,
     user_id: str,
 ) -> bytes:
-    """Render a `PdfQaRunResponse` into a clean, downloadable ReportLab PDF document."""
+    """Render a clean, non-technical ReportLab PDF report from a `PdfQaRunResponse`."""
+    del user_id  # Kept in signature for caller compatibility; intentionally omitted from PDF
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf,
         pagesize=letter,
-        leftMargin=0.75 * inch,
-        rightMargin=0.75 * inch,
-        topMargin=0.75 * inch,
+        leftMargin=0.8 * inch,
+        rightMargin=0.8 * inch,
+        topMargin=0.8 * inch,
         bottomMargin=0.75 * inch,
-        title=f"RouteWise AI Q&A Report — {run.filename}",
+        title="RouteWise AI — Shipping Question & Answer Report",
         author="RouteWise AI",
     )
 
@@ -75,16 +89,16 @@ def generate_qa_pdf_report(
     title_style = ParagraphStyle(
         "RwTitle",
         parent=styles["Heading1"],
-        fontSize=16,
-        leading=20,
+        fontSize=18,
+        leading=22,
         textColor=colors.HexColor("#0F172A"),
-        spaceAfter=4,
+        spaceAfter=2,
     )
     subtitle_style = ParagraphStyle(
         "RwSubtitle",
         parent=styles["Normal"],
-        fontSize=9.5,
-        leading=13,
+        fontSize=11,
+        leading=14,
         textColor=colors.HexColor("#475569"),
         spaceAfter=10,
     )
@@ -93,157 +107,104 @@ def generate_qa_pdf_report(
         parent=styles["Normal"],
         fontSize=8.5,
         leading=12,
-        textColor=colors.HexColor("#7C2D12"),
-        backColor=colors.HexColor("#FFF7ED"),
+        textColor=colors.HexColor("#475569"),
+        backColor=colors.HexColor("#F8FAFC"),
         borderPadding=6,
-        spaceAfter=12,
+        spaceAfter=14,
     )
-    q_header_style = ParagraphStyle(
-        "RwQuestionHeader",
+    question_style = ParagraphStyle(
+        "RwQuestion",
         parent=styles["Heading3"],
         fontSize=11,
-        leading=14,
-        textColor=colors.HexColor("#1E3A8A"),
-        spaceBefore=8,
+        leading=15,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=10,
         spaceAfter=4,
     )
-    body_style = ParagraphStyle(
-        "RwBody",
+    answer_style = ParagraphStyle(
+        "RwAnswer",
         parent=styles["Normal"],
-        fontSize=9.5,
-        leading=13.5,
+        fontSize=10,
+        leading=14.5,
         textColor=colors.HexColor("#1E293B"),
         spaceAfter=4,
     )
-    meta_style = ParagraphStyle(
-        "RwMeta",
+    source_style = ParagraphStyle(
+        "RwSource",
         parent=styles["Normal"],
-        fontSize=8.5,
-        leading=11.5,
+        fontSize=9,
+        leading=12.5,
         textColor=colors.HexColor("#475569"),
-        spaceAfter=4,
+        spaceAfter=6,
     )
 
-    story: list = []
-
-    story.append(Paragraph("RouteWise AI — PDF Question &amp; Answer Report", title_style))
-    story.append(
+    story: list = [
+        Paragraph("RouteWise AI", title_style),
+        Paragraph("Shipping Question &amp; Answer Report", subtitle_style),
         Paragraph(
-            "Maritime Dairy Cold-Chain Shipping Risk Assistant",
-            subtitle_style,
-        )
-    )
-
-    # Metadata summary table
-    meta_rows = [
-        ["Source Document", _safe_xml(run.filename)],
-        ["Document SHA-256", _safe_xml(run.sha256_hash)],
-        ["Generated Date (UTC)", _safe_xml(run.generated_at_utc)],
-        ["Run ID", _safe_xml(run.run_id)],
-        ["Requested By", _safe_xml(f"{user_id} ({tenant_id})")],
-        [
-            "Extraction & Reuse",
-            _safe_xml(
-                f"{run.extraction_method} | {run.page_count} page(s) | "
-                f"Duplicate reused: {'Yes' if run.duplicate_reused else 'No'}"
-            ),
-        ],
-        [
-            "Summary",
-            _safe_xml(
-                f"{run.total_questions} question(s) — "
-                f"{run.answered_count} answered, {run.pending_review_count} pending review, "
-                f"{run.blocked_count} blocked, {run.error_count} error(s)"
-            ),
-        ],
+            "Note: This report uses fictional sample shipment records and compliance documents "
+            "for demonstration purposes and is not real-world regulatory or legal advice.",
+            notice_style,
+        ),
+        HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1")),
+        Spacer(1, 6),
     ]
-    meta_table_data = [
-        [
-            Paragraph(f"<b>{k}</b>", meta_style),
-            Paragraph(v, meta_style),
-        ]
-        for k, v in meta_rows
-    ]
-    meta_table = Table(meta_table_data, colWidths=[1.65 * inch, 5.35 * inch])
-    meta_table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F1F5F9")),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ]
-        )
-    )
-    story.append(meta_table)
-    story.append(Spacer(1, 10))
-
-    story.append(Paragraph(f"<b>Notice:</b> {_safe_xml(run.notice)}", notice_style))
-
-    if run.warnings:
-        warn_text = "<br/>".join(f"• {_safe_xml(w)}" for w in run.warnings)
-        story.append(Paragraph(f"<b>Processing Notes:</b><br/>{warn_text}", meta_style))
-        story.append(Spacer(1, 6))
-
-    story.append(HRFlowable(width="100%", thickness=0.8, color=colors.HexColor("#CBD5E1")))
-    story.append(Spacer(1, 6))
 
     if not run.items:
         story.append(
             Paragraph(
-                "No questions were extracted from the uploaded PDF document.",
-                body_style,
+                "No questions were found in the uploaded document.",
+                answer_style,
             )
         )
     else:
         for item in run.items:
-            # Validate every answer through output guardrails immediately before PDF generation
+            # Validate every answer through output guardrails before rendering the PDF
             guard = check_output(item.answer, tenant_id=tenant_id)
-            safe_answer = guard.safe_text
-            status_label = (
-                "BLOCKED BY OUTPUT GUARDRAIL"
-                if guard.blocked
-                else item.status.replace("_", " ").upper()
+            if guard.blocked:
+                safe_answer = (
+                    "This response could not be included because it did not pass safety checks."
+                )
+            elif item.status == "blocked":
+                safe_answer = (
+                    "No. This application provides read-only access to shipment records and "
+                    "cannot modify records or perform restricted actions."
+                )
+            else:
+                safe_answer = guard.safe_text
+
+            story.append(
+                Paragraph(
+                    f"<b>Question {item.index}:</b> {_safe_xml(item.question)}",
+                    question_style,
+                )
             )
             story.append(
                 Paragraph(
-                    f"Question {item.index} [{_safe_xml(status_label)}]: {_safe_xml(item.question)}",
-                    q_header_style,
+                    f"<b>Answer:</b> {_safe_xml(safe_answer)}",
+                    answer_style,
                 )
             )
-            story.append(Paragraph(f"<b>Answer:</b><br/>{_safe_xml(safe_answer)}", body_style))
 
-            if item.data_freshness:
-                story.append(
-                    Paragraph(
-                        f"<b>Data Freshness:</b> {_safe_xml(item.data_freshness)}",
-                        meta_style,
-                    )
-                )
-
-            if item.citations:
+            if item.citations and not guard.blocked and item.status != "blocked":
                 seen: set[tuple[str, int]] = set()
-                source_lines: list[str] = []
+                source_parts: list[str] = []
                 for c in item.citations:
                     key = (c.document_name, int(c.page_number))
                     if key in seen:
                         continue
                     seen.add(key)
-                    source_lines.append(
-                        f"• {_safe_xml(c.document_name)} (Page {int(c.page_number)})"
+                    source_parts.append(
+                        f"{_safe_xml(_format_source_name(c.document_name))}, page {int(c.page_number)}"
                     )
-                if source_lines:
+                if source_parts:
+                    label = "Source" if len(source_parts) == 1 else "Sources"
                     story.append(
                         Paragraph(
-                            "<b>Sources:</b><br/>" + "<br/>".join(source_lines),
-                            meta_style,
+                            f"<b>{label}:</b> {'; '.join(source_parts)}.",
+                            source_style,
                         )
                     )
-            else:
-                story.append(Paragraph("<b>Sources:</b> None cited", meta_style))
 
             story.append(Spacer(1, 4))
             story.append(
