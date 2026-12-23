@@ -10,6 +10,9 @@
 # (GitHub icon, Fork button, creator avatar badge) is controlled by Streamlit Cloud
 # itself and cannot be removed by config.toml alone.
 
+[server]
+maxUploadSize = 20
+
 [client]
 toolbarMode = "minimal"
 showErrorDetails = "none"

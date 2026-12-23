@@ -1,5 +1,5 @@
 # Lean Streamlit Community Cloud frontend dependencies (app.py talks to FastAPI over HTTPS)
 # For local full-stack development (backend + frontend + tests), run:
 #     pip install -r requirements-dev.txt
-streamlit>=1.40.0,<1.46.0
+streamlit>=1.43.0,<1.46.0
 httpx>=0.27.2,<0.29.0
