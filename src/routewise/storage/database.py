@@ -156,6 +156,17 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS document_hashes (
+    sha256_hash TEXT PRIMARY KEY,
+    document_name TEXT NOT NULL,
+    document_type TEXT NOT NULL DEFAULT 'compliance',
+    status TEXT NOT NULL DEFAULT 'INDEXED' CHECK (status IN ('INDEXED', 'FAILED')),
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    indexed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_document_hashes_name
+    ON document_hashes (document_name);
+
 CREATE TABLE IF NOT EXISTS compliance_chunks (
     chunk_id TEXT PRIMARY KEY,
     document_name TEXT NOT NULL,
@@ -425,6 +436,17 @@ CREATE TABLE IF NOT EXISTS compliance_document_versions (
     content_sha256 TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS document_hashes (
+    sha256_hash TEXT PRIMARY KEY,
+    document_name TEXT NOT NULL,
+    document_type TEXT NOT NULL DEFAULT 'compliance',
+    status TEXT NOT NULL DEFAULT 'INDEXED' CHECK (status IN ('INDEXED', 'FAILED')),
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    indexed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_document_hashes_name
+    ON document_hashes (document_name);
 
 CREATE TABLE IF NOT EXISTS compliance_chunks (
     chunk_id TEXT PRIMARY KEY,

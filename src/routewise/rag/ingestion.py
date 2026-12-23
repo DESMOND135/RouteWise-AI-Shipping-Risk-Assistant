@@ -50,8 +50,70 @@ class IngestionSummary:
     chunks_indexed: int
     backend: str
     ocr_pages: int = 0
+    skipped_duplicates: int = 0
     changed_documents: list[str] = field(default_factory=list)
     invalidated_cache_entries: int = 0
+
+
+def compute_file_sha256(pdf_path: Path) -> str:
+    """Compute a lowercase hex SHA-256 hash for a file using Python hashlib."""
+    return hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+
+
+def is_document_hash_indexed(db: DatabaseManager, sha256_hash: str) -> bool:
+    """Return True if `sha256_hash` is already registered in `document_hashes` as INDEXED."""
+    with db.write_connection() as conn:
+        row = db.execute_fetchone(
+            conn,
+            "SELECT 1 FROM document_hashes WHERE sha256_hash = %s AND status = 'INDEXED'",
+            (sha256_hash,),
+        )
+    return row is not None
+
+
+def register_document_hash(
+    db: DatabaseManager,
+    sha256_hash: str,
+    document_name: str,
+    chunk_count: int,
+    document_type: str = "compliance",
+    status: str = "INDEXED",
+) -> None:
+    """Register a processed document's SHA-256 hash in `document_hashes`."""
+    now_dt = datetime.now(timezone.utc)
+    now_val = now_dt if db.backend == "postgresql" else now_dt.isoformat()
+    with db.write_connection() as conn:
+        if db.backend == "postgresql":
+            db.execute_write(
+                conn,
+                """
+                INSERT INTO document_hashes (
+                    sha256_hash, document_name, document_type, status, chunk_count, indexed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (sha256_hash) DO UPDATE SET
+                    document_name = EXCLUDED.document_name,
+                    status = EXCLUDED.status,
+                    chunk_count = EXCLUDED.chunk_count,
+                    indexed_at = EXCLUDED.indexed_at
+                """,
+                (sha256_hash, document_name, document_type, status, int(chunk_count), now_val),
+            )
+        else:
+            db.execute_write(
+                conn,
+                """
+                INSERT INTO document_hashes (
+                    sha256_hash, document_name, document_type, status, chunk_count, indexed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (sha256_hash) DO UPDATE SET
+                    document_name = excluded.document_name,
+                    status = excluded.status,
+                    chunk_count = excluded.chunk_count,
+                    indexed_at = excluded.indexed_at
+                """,
+                (sha256_hash, document_name, document_type, status, int(chunk_count), now_val),
+            )
+        conn.commit()
 
 
 def compute_compliance_corpus_digests(docs_dir: Path) -> dict[str, str]:
@@ -230,6 +292,27 @@ def ingest_compliance_documents(
             "not bundled in the default configuration; using text extraction."
         )
 
+    # Check `document_hashes` before indexing: if every PDF is already registered as INDEXED
+    # and the store already has chunks, skip redundant extraction and re-indexing.
+    file_hashes: dict[Path, str] = {p: compute_file_sha256(p) for p in pdf_files}
+    if db is not None and store.count() > 0:
+        already_indexed = [
+            p for p, digest in file_hashes.items() if is_document_hash_indexed(db, digest)
+        ]
+        if len(already_indexed) == len(pdf_files):
+            logger.info(
+                "All %d compliance PDF(s) already registered in document_hashes; skipping duplicate indexing.",
+                len(pdf_files),
+                extra={"event": "ingestion_skipped_duplicate_hashes"},
+            )
+            return IngestionSummary(
+                documents_processed=0,
+                pages_extracted=0,
+                chunks_indexed=0,
+                backend=store.backend_name,
+                skipped_duplicates=len(pdf_files),
+            )
+
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
@@ -285,6 +368,20 @@ def ingest_compliance_documents(
     changed_docs = []
     invalidated_entries = 0
     if db is not None:
+        chunks_per_doc: dict[str, int] = {}
+        for ch in chunks:
+            chunks_per_doc[ch.document_name] = chunks_per_doc.get(ch.document_name, 0) + 1
+        for pdf_path, digest in file_hashes.items():
+            doc_chunks = chunks_per_doc.get(pdf_path.name, 0)
+            if doc_chunks > 0:
+                register_document_hash(
+                    db=db,
+                    sha256_hash=digest,
+                    document_name=pdf_path.name,
+                    chunk_count=doc_chunks,
+                    document_type="compliance",
+                    status="INDEXED",
+                )
         changed_docs, invalidated_entries = sync_compliance_document_versions(
             docs_dir, db, semantic_cache
         )

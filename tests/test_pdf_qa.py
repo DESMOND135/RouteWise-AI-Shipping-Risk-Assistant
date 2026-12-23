@@ -406,3 +406,43 @@ def test_indirect_prompt_injection_and_semantic_cache_hit_in_pdf_qa(test_setting
         assert d2["items"][1]["status"] == "blocked"
 
 
+def test_document_hashes_table_skips_duplicate_compliance_indexing(test_settings, tmp_path):
+    from routewise.rag.embeddings import build_embedder
+    from routewise.rag.ingestion import (
+        compute_file_sha256,
+        ingest_compliance_documents,
+        is_document_hash_indexed,
+    )
+    from routewise.rag.vector_store import build_document_store
+    from routewise.storage.database import DatabaseManager
+
+    db = DatabaseManager(test_settings)
+    db.init_schema()
+    embedder = build_embedder(test_settings)
+    store = build_document_store(test_settings, db=db)
+
+    docs_dir = tmp_path / "sample_compliance"
+    docs_dir.mkdir()
+    pdf_file = docs_dir / "FICTIONAL_Test_SOP.pdf"
+    pdf_file.write_bytes(_make_text_pdf(["Chilled milk must be kept between 0 C and 4 C."]))
+    expected_sha = compute_file_sha256(pdf_file)
+
+    assert is_document_hash_indexed(db, expected_sha) is False
+
+    # First run: indexes document and registers its SHA-256 hash in `document_hashes`
+    first = ingest_compliance_documents(docs_dir, embedder, store, test_settings, db=db)
+    assert first.documents_processed == 1
+    assert first.chunks_indexed >= 1
+    assert first.skipped_duplicates == 0
+    assert is_document_hash_indexed(db, expected_sha) is True
+
+    # Second run: hash exists as INDEXED -> skips duplicate extraction & indexing
+    with patch("routewise.rag.ingestion.extract_pdf_pages") as mock_extract:
+        second = ingest_compliance_documents(docs_dir, embedder, store, test_settings, db=db)
+        assert second.documents_processed == 0
+        assert second.chunks_indexed == 0
+        assert second.skipped_duplicates == 1
+        assert mock_extract.call_count == 0
+
+
+
