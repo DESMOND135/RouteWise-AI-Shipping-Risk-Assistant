@@ -572,24 +572,90 @@ def _render_user_message(content: str, meta: dict[str, Any], msg_key: str) -> No
     _render_citations_only(meta)
 
 
+def _inject_chat_styles() -> None:
+    """Style a clean, minimal chat interface: no avatars, right-aligned blue user bubbles, left neutral assistant."""
+    st.markdown(
+        """
+        <style>
+        [data-testid="stChatMessageAvatarUser"],
+        [data-testid="stChatMessageAvatarAssistant"],
+        [data-testid="chatAvatarIcon-user"],
+        [data-testid="chatAvatarIcon-assistant"] {
+            display: none !important;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]),
+        [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
+            flex-direction: row-reverse;
+            justify-content: flex-end;
+            background: transparent !important;
+            padding: 0.25rem 0;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stChatMessageContent"],
+        [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) [data-testid="stChatMessageContent"] {
+            background-color: #DBEAFE;
+            color: #0F172A;
+            border-radius: 16px 16px 4px 16px;
+            padding: 0.7rem 1rem;
+            max-width: 78%;
+            margin-left: auto;
+            flex: 0 1 auto;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]),
+        [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) {
+            background: transparent !important;
+            padding: 0.25rem 0;
+        }
+        [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) [data-testid="stChatMessageContent"],
+        [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) [data-testid="stChatMessageContent"] {
+            background-color: #FFFFFF;
+            color: #0F172A;
+            border: 1px solid #E2E8F0;
+            border-radius: 16px 16px 16px 4px;
+            padding: 0.85rem 1.05rem;
+            max-width: 88%;
+            margin-right: auto;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _format_citation_title(document_name: str) -> str:
+    name = (document_name or "").strip()
+    if name.lower().endswith(".pdf"):
+        name = name[:-4]
+    name = name.replace("_", " ").strip()
+    if name.upper().startswith("FICTIONAL "):
+        name = "Fictional " + name[len("FICTIONAL ") :]
+    return name or "Compliance Document"
+
+
 def _render_citations_only(meta: dict[str, Any]) -> None:
     citations = (meta or {}).get("citations") or []
     if not citations:
         return
-    seen: set[tuple[str, int]] = set()
-    unique_citations: list[dict[str, Any]] = []
+    pages_by_doc: dict[str, list[int]] = {}
     for c in citations:
-        key = (c.get("document_name", ""), int(c.get("page_number", 0)))
-        if key not in seen:
-            seen.add(key)
-            unique_citations.append(c)
+        title = _format_citation_title(str(c.get("document_name", "")))
+        pg = int(c.get("page_number", 0))
+        pages_by_doc.setdefault(title, [])
+        if pg and pg not in pages_by_doc[title]:
+            pages_by_doc[title].append(pg)
 
-    with st.expander(f"Sources ({len(unique_citations)})", expanded=False):
-        for c in unique_citations:
-            st.markdown(
-                f"- **{c['document_name']}**, Page {c['page_number']}  \n"
-                f"  > {c['excerpt']}..."
-            )
+    parts: list[str] = []
+    for title, pages in pages_by_doc.items():
+        sorted_pages = sorted(pages)
+        if len(sorted_pages) == 1:
+            parts.append(f"{title}, page {sorted_pages[0]}")
+        elif sorted_pages:
+            parts.append(f"{title}, pages {', '.join(str(p) for p in sorted_pages)}")
+        else:
+            parts.append(title)
+
+    if parts:
+        label = "Source" if len(parts) == 1 else "Sources"
+        st.caption(f"{label}: {'; '.join(parts)}.")
 
 
 def _render_developer_diagnostics(meta: dict[str, Any]) -> None:
@@ -1277,8 +1343,8 @@ def main() -> None:
                 st.error(f"Backend unreachable at `{API_BASE_URL}`.")
 
     # Main page header
+    _inject_chat_styles()
     st.title("RouteWise AI")
-    st.caption("Shipping Risk Assistant")
 
     if not dev_mode:
         _render_chat_panel(

@@ -192,7 +192,8 @@ def test_pdf_qa_end_to_end_dedup_guardrails_isolation_and_report_download(test_s
         assert "Question 1:" in report_text
         assert "Question 2:" in report_text
         assert "Question 3:" in report_text
-        assert "Answer:" in report_text
+        # No raw Markdown bold asterisks in the formatted PDF
+        assert "**" not in report_text
         # Technical metadata must NOT appear in the user-facing PDF report
         assert expected_sha[:16] not in report_text
         assert run1["run_id"] not in report_text
@@ -467,6 +468,60 @@ def test_pdf_qa_hitl_email_approval_and_rejection_update_pdf_report(test_setting
         )
         assert "SHP-2026-1001" in text_after
         assert "requires human review" not in text_after.lower()
+
+
+def test_pdf_report_renders_markdown_tables_bold_and_unicode_temperature_cleanly():
+    from routewise.pdf_qa.report_generator import generate_qa_pdf_report
+    from routewise.schemas import Citation, PdfQaItem, PdfQaRunResponse
+
+    run = PdfQaRunResponse(
+        run_id="pdfqa-mdtable",
+        doc_id="qdoc-mdtable",
+        filename="dairy_questions.pdf",
+        sha256_hash="b" * 64,
+        file_size_bytes=512,
+        page_count=1,
+        extraction_method="pypdf",
+        total_questions=1,
+        answered_count=1,
+        items=[
+            PdfQaItem(
+                index=1,
+                question="What are the dairy storage temperature bands?",
+                answer=(
+                    "Under policy, **chilled milk** must stay at **0.0\u202f°C – +4.0\u202f°C**.\n\n"
+                    "| Product | Range | Critical |\n"
+                    "| --- | --- | --- |\n"
+                    "| Pasteurized Milk | 0.0\u202f°C – +4.0\u202f°C | ≥ +6.0\u202f°C |\n"
+                ),
+                status="answered",
+                citations=[
+                    Citation(
+                        document_name="FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf",
+                        page_number=1,
+                        score=0.9,
+                        excerpt="Milk 0-4C",
+                    ),
+                    Citation(
+                        document_name="FICTIONAL_Maritime_Dairy_Cold_Chain_SOP_2026.pdf",
+                        page_number=2,
+                        score=0.8,
+                        excerpt="Excursion",
+                    ),
+                ],
+            )
+        ],
+        generated_at_utc="2026-12-23T00:00:00Z",
+        report_download_path="/api/v1/pdf-qa/runs/pdfqa-mdtable/report",
+    )
+    pdf_bytes = generate_qa_pdf_report(run, tenant_id="tenant-acme", user_id="user1")
+    text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(pdf_bytes)).pages)
+    assert "**" not in text
+    assert "| --- |" not in text
+    assert "Pasteurized Milk" in text
+    assert "0.0 °C" in text
+    assert "pages 1, 2" in text
+
 
 
 

@@ -15,6 +15,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Install DejaVu Unicode TrueType fonts for crisp PDF report rendering (e.g., °C, –, ≥)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install Python dependencies first for better layer caching
 COPY requirements.txt requirements-backend.txt pyproject.toml ./
 RUN pip install --upgrade pip \
