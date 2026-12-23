@@ -316,7 +316,26 @@ def test_streamlit_ui_four_user_login_logout_and_strict_chat_isolation(api_clien
         at.text_input(key=f"login_password_{username}").set_value(password).run()
         at.button[0].click().run()
 
-    with patch.object(httpx, "Client", _FakeHttpxClient):
+    # Streamlit 1.45 AppTest's ChatInput.set_value() emits StringTriggerValue without
+    # `file_uploader_state` when `st.chat_input(..., accept_file="multiple")` is used.
+    from streamlit.elements.widgets import chat as _st_chat
+
+    _orig_deserialize = _st_chat.ChatInputSerde.deserialize
+
+    def _compat_deserialize(self, ui_value, widget_id=""):
+        if (
+            self.accept_files
+            and ui_value is not None
+            and ui_value.HasField("data")
+            and not hasattr(ui_value, "file_uploader_state")
+        ):
+            return _st_chat.ChatInputValue(text=ui_value.data, files=[])
+        return _orig_deserialize(self, ui_value, widget_id)
+
+    with (
+        patch.object(httpx, "Client", _FakeHttpxClient),
+        patch.object(_st_chat.ChatInputSerde, "deserialize", _compat_deserialize),
+    ):
         at = AppTest.from_file("app.py", default_timeout=20)
         at.run()
         assert not at.exception
