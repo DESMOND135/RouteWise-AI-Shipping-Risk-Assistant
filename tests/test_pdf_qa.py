@@ -387,6 +387,89 @@ def test_postgres_hybrid_or_tsquery_avoids_strict_and_zero_scores():
     assert "what" not in tsq.split(" | ")
 
 
+def test_pdf_qa_hitl_email_approval_and_rejection_update_pdf_report(test_settings):
+    """End-to-end HITL PDF workflow: email alert -> approve/reject -> updated PDF report."""
+    import json
+
+    test_settings.reviewer_email = "reviewer@example.com"
+    test_settings.email_provider = "simulated"
+    app = create_app(settings=test_settings, auto_bootstrap=True)
+    with TestClient(app) as client:
+        creds = json.loads(
+            Path(test_settings.resolved_local_creds_json_path()).read_text(encoding="utf-8")
+        )
+        h_user1 = _login(client, "user1", creds)
+        h_admin = _login(client, "admin", creds)
+
+        # Two HITL-triggering questions (SHP-2026-1001 excursion alert + SHP-2026-1002 customs hold)
+        pdf_bytes = _make_text_pdf(
+            [
+                "1. What is the cold-chain risk for shipment SHP-2026-1001?",
+                "2. Why is shipment SHP-2026-1002 on customs hold?",
+            ]
+        )
+        up = client.post(
+            "/api/v1/pdf-qa/upload",
+            files={"file": ("hitl_pdf.pdf", pdf_bytes, "application/pdf")},
+            headers=h_user1,
+        )
+        assert up.status_code == 200, up.text
+        run = up.json()
+        assert run["pending_review_count"] == 2
+        rev1_id = run["items"][0]["hitl_review_id"]
+        rev2_id = run["items"][1]["hitl_review_id"]
+        assert rev1_id and rev2_id
+
+        # Verify email notifications were generated with reason & review link
+        outbox = Path(test_settings.resolved_simulated_email_path())
+        assert outbox.exists()
+        email_text = outbox.read_text(encoding="utf-8")
+        assert rev1_id in email_text
+        assert "review_id=" in email_text
+
+        # Initial PDF report hides unapproved drafts
+        r_before = client.get(run["report_download_path"], headers=h_user1)
+        assert r_before.status_code == 200
+        text_before = "\n".join(
+            (p.extract_text() or "") for p in PdfReader(io.BytesIO(r_before.content)).pages
+        )
+        assert "requires human review" in text_before.lower()
+        assert rev1_id not in text_before
+
+        # Admin approves Q1 and rejects Q2
+        d1 = client.post(
+            f"/api/v1/reviews/{rev1_id}/admin-decision",
+            json={"decision": "APPROVED", "reviewer_note": "Verified milk reefer log."},
+            headers=h_admin,
+        )
+        assert d1.status_code == 200
+        d2 = client.post(
+            f"/api/v1/reviews/{rev2_id}/admin-decision",
+            json={"decision": "REJECTED", "reviewer_note": "Awaiting vet certificate."},
+            headers=h_admin,
+        )
+        assert d2.status_code == 200
+
+        # Hydrated run now releases Q1 approved answer and marks Q2 rejected
+        refreshed = client.get(f"/api/v1/pdf-qa/runs/{run['run_id']}", headers=h_user1)
+        assert refreshed.status_code == 200
+        ref_body = refreshed.json()
+        assert ref_body["items"][0]["status"] == "answered"
+        assert "SHP-2026-1001" in ref_body["items"][0]["answer"]
+        assert ref_body["items"][1]["status"] == "blocked"
+        assert "rejected" in ref_body["items"][1]["answer"].lower()
+
+        # Updated PDF report now includes the approved Q1 answer and hides rejected Q2 draft
+        r_after = client.get(run["report_download_path"], headers=h_user1)
+        assert r_after.status_code == 200
+        text_after = "\n".join(
+            (p.extract_text() or "") for p in PdfReader(io.BytesIO(r_after.content)).pages
+        )
+        assert "SHP-2026-1001" in text_after
+        assert "requires human review" not in text_after.lower()
+
+
+
 def test_indirect_prompt_injection_and_semantic_cache_hit_in_pdf_qa(test_settings):
     app = create_app(settings=test_settings, auto_bootstrap=True)
     with TestClient(app) as client:

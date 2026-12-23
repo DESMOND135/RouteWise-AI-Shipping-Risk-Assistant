@@ -47,6 +47,7 @@ from routewise.observability.metrics import (
     render_prometheus_text,
 )
 from routewise.pdf_qa.extractor import PdfExtractionError, PdfValidationError
+from routewise.pdf_qa.processor import hydrate_hitl_statuses
 from routewise.pdf_qa.report_generator import generate_qa_pdf_report
 from routewise.pdf_qa.repository import PdfQaAccessError
 from routewise.schemas import (
@@ -1135,7 +1136,7 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         if run is None:
             raise HTTPException(status_code=404, detail="PDF Q&A run not found.")
-        return run
+        return await asyncio.to_thread(hydrate_hitl_statuses, run, t_id, u_id, c.hitl_queue)
 
     @app.get(
         "/api/v1/pdf-qa/runs/{run_id}/report",
@@ -1153,7 +1154,8 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
         if run is None:
             raise HTTPException(status_code=404, detail="PDF Q&A run not found.")
 
-        pdf_bytes = await asyncio.to_thread(generate_qa_pdf_report, run, t_id, u_id)
+        hydrated_run = await asyncio.to_thread(hydrate_hitl_statuses, run, t_id, u_id, c.hitl_queue)
+        pdf_bytes = await asyncio.to_thread(generate_qa_pdf_report, hydrated_run, t_id, u_id)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",

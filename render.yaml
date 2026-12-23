@@ -81,7 +81,7 @@ services:
       - key: GRAFANA_CLOUD_API_TOKEN
         sync: false # Grafana Cloud Access Policy Token with metrics:write scope
       - key: EMAIL_PROVIDER
-        value: simulated # Set to "resend" (HTTPS API). Render FREE blocks SMTP ports 25/465/587, so "smtp" will not work here.
+        value: resend # Uses Resend HTTPS API (port 443) with RESEND_API_KEY secret in Render dashboard
       - key: REVIEWER_EMAIL
         sync: false # Reviewer address for HITL notifications (with Resend's free onboarding sender it must be your Resend account email)
       - key: RESEND_API_KEY

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from routewise.agent.orchestrator import RouteWiseOrchestrator
 from routewise.config import Settings
+from routewise.hitl.review_queue import HitlReviewQueue
 from routewise.observability.logging_config import get_logger, scrub_text
 from routewise.pdf_qa.extractor import (
     compute_sha256_hex,
@@ -254,3 +255,65 @@ class PdfQaProcessor:
 
         await asyncio.to_thread(self.repository.save_run, run, tenant_id, user_id)
         return run
+
+
+def hydrate_hitl_statuses(
+    run: PdfQaRunResponse,
+    tenant_id: str,
+    user_id: str,
+    hitl_queue: HitlReviewQueue,
+) -> PdfQaRunResponse:
+    """Sync PDF Q&A items with live HITL approval/rejection decisions so updated PDFs release approved answers."""
+    if not any(it.hitl_review_id for it in run.items):
+        return run
+
+    updated_items: list[PdfQaItem] = []
+    for item in run.items:
+        if not item.hitl_review_id:
+            updated_items.append(item)
+            continue
+
+        live = hitl_queue.get_public_status(
+            tenant_id=tenant_id,
+            review_id=item.hitl_review_id,
+            requesting_user_id=user_id,
+        )
+        if live is None:
+            updated_items.append(item)
+            continue
+
+        if live.status == "APPROVED" and live.approved_answer:
+            approved_text = scrub_text(live.approved_answer)
+            updated_items.append(
+                item.model_copy(
+                    update={
+                        "status": "answered",
+                        "answer": approved_text,
+                    }
+                )
+            )
+        elif live.status == "REJECTED":
+            note_suffix = f" Reviewer note: {live.reviewer_note}" if live.reviewer_note else ""
+            updated_items.append(
+                item.model_copy(
+                    update={
+                        "status": "blocked",
+                        "answer": (
+                            "This response was rejected during human review and cannot be released."
+                            + note_suffix
+                        ),
+                    }
+                )
+            )
+        else:
+            updated_items.append(item)
+
+    return run.model_copy(
+        update={
+            "items": updated_items,
+            "answered_count": sum(1 for it in updated_items if it.status == "answered"),
+            "blocked_count": sum(1 for it in updated_items if it.status == "blocked"),
+            "pending_review_count": sum(1 for it in updated_items if it.status == "pending_review"),
+            "error_count": sum(1 for it in updated_items if it.status == "error"),
+        }
+    )

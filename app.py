@@ -705,6 +705,7 @@ def _render_pdf_runs_in_chat(
                     _render_citations_only({"citations": citations})
 
         run_id = run.get("run_id")
+        has_pending = any(it.get("status") == "pending_review" for it in items)
         if run_id:
             report_bytes = report_cache.get(run_id)
             if report_bytes is None:
@@ -712,7 +713,25 @@ def _render_pdf_runs_in_chat(
                 if report_bytes:
                     report_cache[run_id] = report_bytes
                     st.session_state.pdf_qa_report_cache = report_cache
-            if report_bytes:
+
+            if has_pending:
+                c_dl, c_ref = st.columns([1, 1])
+                if report_bytes:
+                    c_dl.download_button(
+                        label="Download PDF",
+                        data=report_bytes,
+                        file_name=f"routewise_qa_report_{run_id}.pdf",
+                        mime="application/pdf",
+                        key=f"pdf_dl_{msg_key}_{run_id}_{idx}",
+                    )
+                if c_ref.button("Refresh Review Status", key=f"pdf_ref_{msg_key}_{run_id}_{idx}"):
+                    refreshed = _get_json(f"/api/v1/pdf-qa/runs/{run_id}", token=session_token)
+                    if refreshed:
+                        pdf_runs[idx] = refreshed
+                        report_cache.pop(run_id, None)
+                        st.session_state.pdf_qa_report_cache = report_cache
+                        st.rerun()
+            elif report_bytes:
                 st.download_button(
                     label="Download PDF",
                     data=report_bytes,

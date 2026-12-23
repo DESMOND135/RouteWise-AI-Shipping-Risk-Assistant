@@ -166,10 +166,13 @@ def generate_qa_pdf_report(
                     "This response could not be included because it did not pass safety checks."
                 )
             elif item.status == "blocked":
-                safe_answer = (
-                    "No. This application provides read-only access to shipment records and "
-                    "cannot modify records or perform restricted actions."
-                )
+                if item.hitl_review_id:
+                    safe_answer = guard.safe_text
+                else:
+                    safe_answer = (
+                        "No. This application provides read-only access to shipment records and "
+                        "cannot modify records or perform restricted actions."
+                    )
             else:
                 safe_answer = guard.safe_text
 
