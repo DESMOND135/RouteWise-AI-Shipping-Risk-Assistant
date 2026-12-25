@@ -1463,20 +1463,28 @@ class RouteWiseOrchestrator:
         """If the request is ambiguous, execute independent tasks, persist pending state, and pause."""
         if self.clarification_repo is None:
             return None
-        if not state.get("input_allowed", True):
-            return None
-        if state.get("cache_status") == "HIT":
-            return None
 
-        question = state.get("sanitized_question") or state.get("raw_question") or ""
-        if is_greeting_or_smalltalk(question):
+        raw_question = state.get("raw_question") or ""
+        if is_greeting_or_smalltalk(raw_question):
             return None
 
         prior_state = state.get("prior_agent_state") or {}
         prior_ids = list(prior_state.get("last_shipment_ids") or [])
-        need = detect_clarification_need(question, prior_shipment_ids=prior_ids)
+        need = detect_clarification_need(raw_question, prior_shipment_ids=prior_ids)
         if need is None:
             return None
+
+        # Pure side-effect-free input guardrail check: if blocked, let the graph's guardrail_in
+        # node handle and log the block exactly once.
+        chk = check_input(
+            raw_question,
+            tenant_id=state["tenant_id"],
+            prior_shipment_ids=prior_ids,
+            has_prior_turns=bool(state.get("has_prior_turns", False)),
+        )
+        if not chk.allowed:
+            return None
+        question = chk.sanitized_text
 
         tenant_id = state["tenant_id"]
         user_id = state["user_id"]
@@ -1886,10 +1894,8 @@ class RouteWiseOrchestrator:
                         "conversation_id": conv_id,
                     },
                 ):
-                    # Check if input is valid and requires asynchronous clarification before full planning
-                    pre_guard = self._node_guardrail_in(initial_state)
-                    pre_state: OrchestratorState = {**initial_state, **pre_guard}
-                    paused = self._try_pause_for_clarification(pre_state)
+                    # Check if input requires asynchronous clarification before running the full graph
+                    paused = self._try_pause_for_clarification(initial_state)
                     if paused is not None:
                         return self._build_chat_response(paused, t0)
 
@@ -1965,10 +1971,8 @@ class RouteWiseOrchestrator:
                 run_type="chain",
                 metadata={"request_id": request_id, "tenant_id": tenant_id, "conversation_id": conv_id},
             ):
-                # Check if input is valid and requires asynchronous clarification before full planning
-                pre_guard = self._node_guardrail_in(initial_state)
-                pre_state: OrchestratorState = {**initial_state, **pre_guard}
-                paused = self._try_pause_for_clarification(pre_state)
+                # Check if input requires asynchronous clarification before running the prep graph
+                paused = self._try_pause_for_clarification(initial_state)
                 if paused is not None:
                     resp = self._build_chat_response(paused, t0)
                     yield ("clarification", paused["clarification"] or {})
