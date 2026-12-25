@@ -860,7 +860,8 @@ class RouteWiseOrchestrator:
                             )
                         ):
                             if (
-                                not any(p["tool"] == "compliance_rag_tool" for p in planned)
+                                rag_result is None
+                                and not any(p["tool"] == "compliance_rag_tool" for p in planned)
                                 and len(planned) < self.settings.max_agent_steps
                             ):
                                 planned.append(
