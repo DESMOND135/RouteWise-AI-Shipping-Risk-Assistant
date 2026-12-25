@@ -910,7 +910,7 @@ def _render_clarification_card(
 
         col_submit, col_skip = st.columns([1, 1])
         submit_clicked = col_submit.button(
-            "Continue",
+            "Submit",
             type="primary",
             use_container_width=True,
             key=f"clar_submit_{cid}_{msg_idx}",

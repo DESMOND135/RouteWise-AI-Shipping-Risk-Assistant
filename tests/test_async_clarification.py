@@ -26,7 +26,11 @@ def test_detect_clarification_skips_specific_queries_and_triggers_on_ambiguous_o
     assert detect_clarification_need("What is the weather at Rotterdam port?") is None
     assert detect_clarification_need("What storage temperature is required for chilled milk?") is None
     assert detect_clarification_need("List all delayed dairy shipments") is None
-    assert detect_clarification_need("Check my shipment", prior_shipment_ids=["SHP-2026-1001"]) is None
+    # Explicit referential follow-up uses prior shipment context
+    assert detect_clarification_need("Check that shipment weather", prior_shipment_ids=["SHP-2026-1001"]) is None
+    # New ambiguous request in an existing conversation STILL triggers clarification (never silently redirects to HITL)
+    assert detect_clarification_need("Check my shipment risk and compliance policies", prior_shipment_ids=["SHP-2026-1001"]) is not None
+    assert detect_clarification_need("Check the port weather forecast", prior_shipment_ids=["SHP-2026-1001"]) is not None
 
     need_shp = detect_clarification_need("Check my shipment risk and compliance policies")
     assert need_shp is not None
@@ -59,6 +63,7 @@ def test_async_clarification_pause_releases_semaphore_reuses_independent_work_an
         clar = body1["clarification"]
         assert clar is not None
         assert clar["status"] == "PENDING"
+        assert body1["hitl"]["requires_review"] is False
         assert clar["allow_skip"] is True
         assert clar["independent_summary"]
         field_types = {f["field_type"] for f in clar["fields"]}

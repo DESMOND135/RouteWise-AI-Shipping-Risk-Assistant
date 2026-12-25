@@ -31,7 +31,8 @@ _AGGREGATE_SHIPMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMBIGUOUS_SHIPMENT_RE = re.compile(
-    r"\b(?:my|our|the|this|a)\s+(?:shipment|cargo|container|reefer|order)\b"
+    r"\b(?:my|our|the|this|a)\s+(?:dairy\s+)?(?:shipment|cargo|container|reefer|order)\b"
+    r"|\b(?:check|assess|review|inspect|evaluate|track)\s+(?:a\s+|the\s+|my\s+|our\s+)?(?:dairy\s+)?(?:shipment|cargo|container|reefer)\b"
     r"|\bshipment\s+(?:risk|status|check|assessment|update|delay)\b",
     re.IGNORECASE,
 )
@@ -113,6 +114,12 @@ class StoredClarification:
         )
 
 
+_REFERENTIAL_FOLLOWUP_RE = re.compile(
+    r"\b(?:that\s+shipment|this\s+shipment|the\s+same\s+shipment|its\s+(?:status|weather|risk|temperature|eta|customs)|for\s+it|about\s+it)\b",
+    re.IGNORECASE,
+)
+
+
 def detect_clarification_need(
     question: str,
     prior_shipment_ids: list[str] | None = None,
@@ -120,8 +127,8 @@ def detect_clarification_need(
     """Detect whether a user's request is underspecified and benefits from async clarification.
 
     Returns `None` for already-specific questions (explicit shipment ID, named port,
-    product-specific compliance question, aggregate/list queries, or follow-ups that
-    already have shipment context).
+    general product SOP policy questions without an ambiguous shipment ask, aggregate/list
+    queries, or explicit referential follow-ups like "that shipment" / "its weather").
     """
     q = (question or "").strip()
     if not q or len(q) < 6:
@@ -130,21 +137,19 @@ def detect_clarification_need(
     q_low = q.lower()
     has_shipment_id = bool(_SHIPMENT_ID_RE.search(q))
     has_port = any(p.lower() in q_low for p in _KNOWN_PORTS)
-    has_product = any(prod in q_low for prod in _DAIRY_PRODUCTS)
     is_aggregate = bool(_AGGREGATE_SHIPMENT_RE.search(q))
-    has_prior_shp = bool(prior_shipment_ids)
+    is_referential_followup = bool(prior_shipment_ids) and bool(_REFERENTIAL_FOLLOWUP_RE.search(q))
 
     wants_compliance = bool(_COMPLIANCE_HINT_RE.search(q))
     wants_weather = bool(_WEATHER_ASK_RE.search(q))
     wants_advisories = bool(_ADVISORY_HINT_RE.search(q))
 
-    # Case 1: Ambiguous shipment request without a specific ID, product, aggregate, or prior ID
+    # Case 1: Ambiguous shipment request without a specific SHP-ID, aggregate, or explicit follow-up
     if (
         _AMBIGUOUS_SHIPMENT_RE.search(q)
         and not has_shipment_id
         and not is_aggregate
-        and not has_prior_shp
-        and not has_product
+        and not is_referential_followup
     ):
         return ClarificationNeed(
             reason="missing_shipment",
@@ -155,8 +160,8 @@ def detect_clarification_need(
             wants_advisories=wants_advisories,
         )
 
-    # Case 2: Port weather request without naming a port or shipment ID
-    if wants_weather and not has_port and not has_shipment_id and not has_prior_shp:
+    # Case 2: Port weather request without naming a port, shipment ID, or explicit follow-up
+    if wants_weather and not has_port and not has_shipment_id and not is_referential_followup:
         return ClarificationNeed(
             reason="missing_port",
             title="Select destination port",
