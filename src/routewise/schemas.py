@@ -41,6 +41,39 @@ class HitlReviewSummary(BaseModel):
     reviewer_note: str = ""
 
 
+class ClarificationOption(BaseModel):
+    value: str
+    label: str
+
+
+class ClarificationField(BaseModel):
+    field_id: str
+    label: str
+    field_type: Literal["single_select", "multi_select", "text"]
+    required: bool = False
+    options: list[ClarificationOption] = Field(default_factory=list)
+    placeholder: str = ""
+    default: Any = None
+
+
+class ClarificationPrompt(BaseModel):
+    clarification_id: str
+    conversation_id: str
+    title: str
+    message: str
+    independent_summary: str = ""
+    allow_skip: bool = True
+    skip_label: str = "Skip"
+    fields: list[ClarificationField] = Field(default_factory=list)
+    status: Literal["PENDING", "RESUMED", "SKIPPED", "EXPIRED"] = "PENDING"
+
+
+class ClarificationResumeRequest(BaseModel):
+    responses: dict[str, Any] = Field(default_factory=dict)
+    skipped: bool = False
+    bypass_cache: bool = False
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     conversation_id: str | None = Field(
@@ -79,6 +112,7 @@ class ChatResponse(BaseModel):
     referenced_shipment_ids: list[str] = Field(default_factory=list)
     guardrails: GuardrailReport = Field(default_factory=GuardrailReport)
     hitl: HitlReviewSummary = Field(default_factory=HitlReviewSummary)
+    clarification: ClarificationPrompt | None = None
     latency_ms: float = 0.0
     notice: str = (
         "DATA NOTICE: Uses clearly labelled fictional maritime dairy shipment records, sample "

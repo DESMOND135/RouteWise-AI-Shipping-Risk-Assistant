@@ -239,6 +239,26 @@ CREATE TABLE IF NOT EXISTS pdf_qa_runs (
 CREATE INDEX IF NOT EXISTS idx_pdf_qa_runs_owner
     ON pdf_qa_runs (tenant_id, user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS pending_clarifications (
+    clarification_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    original_question TEXT NOT NULL,
+    prompt_title TEXT NOT NULL,
+    prompt_message TEXT NOT NULL,
+    fields_json TEXT NOT NULL DEFAULT '[]',
+    independent_summary TEXT NOT NULL DEFAULT '',
+    workflow_state_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RESUMED', 'SKIPPED', 'EXPIRED')),
+    user_response_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_pending_clarifications_owner
+    ON pending_clarifications (tenant_id, user_id, status, created_at DESC);
+
 CREATE TRIGGER IF NOT EXISTS trg_shipments_cache_inv_del
 AFTER DELETE ON shipments
 FOR EACH ROW
@@ -522,6 +542,26 @@ CREATE TABLE IF NOT EXISTS pdf_qa_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_pdf_qa_runs_owner
     ON pdf_qa_runs (tenant_id, user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_clarifications (
+    clarification_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    original_question TEXT NOT NULL,
+    prompt_title TEXT NOT NULL,
+    prompt_message TEXT NOT NULL,
+    fields_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    independent_summary TEXT NOT NULL DEFAULT '',
+    workflow_state_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RESUMED', 'SKIPPED', 'EXPIRED')),
+    user_response_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pending_clarifications_owner
+    ON pending_clarifications (tenant_id, user_id, status, created_at DESC);
 
 CREATE OR REPLACE FUNCTION fn_invalidate_semantic_cache_on_shipment_change()
 RETURNS TRIGGER AS $$

@@ -34,6 +34,12 @@ from langgraph.graph import END, START, StateGraph
 
 from routewise.agent.budget import ExecutionBudget
 from routewise.agent.checkpointer import CheckpointerManager
+from routewise.agent.clarification import (
+    ClarificationRepository,
+    ClarificationStateError,
+    build_clarification_fields,
+    detect_clarification_need,
+)
 from routewise.agent.resilience import (
     CircuitBreakerRegistry,
     CircuitOpenError,
@@ -61,6 +67,8 @@ from routewise.schemas import (
     ChatRequest,
     ChatResponse,
     Citation,
+    ClarificationPrompt,
+    ClarificationResumeRequest,
     GuardrailReport,
     HitlReviewSummary,
     ToolCallTrace,
@@ -166,6 +174,7 @@ class OrchestratorState(TypedDict, total=False):
     final_answer: str
     citations: list[dict[str, Any]]
     hitl_summary: dict[str, Any]
+    clarification: dict[str, Any] | None
     started_at: float
     llm_degraded: bool
     budget_exhausted_reason: str | None
@@ -193,6 +202,7 @@ class RouteWiseOrchestrator:
         event_logger: ApplicationEventLogger | None = None,
         checkpointer: CheckpointerManager | None = None,
         circuit_breakers: CircuitBreakerRegistry | None = None,
+        clarification_repo: ClarificationRepository | None = None,
     ) -> None:
         self.settings = settings
         self.shipment_tool = shipment_tool
@@ -205,6 +215,7 @@ class RouteWiseOrchestrator:
         self.llm_gateway = llm_gateway
         self.event_logger = event_logger
         self.checkpointer = checkpointer
+        self.clarification_repo = clarification_repo
         self.circuit_breakers = circuit_breakers or CircuitBreakerRegistry(
             failure_threshold=settings.circuit_breaker_failure_threshold,
             cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
@@ -1437,8 +1448,405 @@ class RouteWiseOrchestrator:
                 pii_redacted=bool(final_state.get("pii_redacted", False)),
             ),
             hitl=HitlReviewSummary(**(final_state.get("hitl_summary") or {})),
+            clarification=(
+                ClarificationPrompt(**final_state["clarification"])
+                if final_state.get("clarification")
+                else None
+            ),
             latency_ms=latency_ms,
         )
+
+    # ------------------------------------------------------------------
+    # Asynchronous clarification: pause with independent work, resume later
+    # ------------------------------------------------------------------
+    def _try_pause_for_clarification(self, state: OrchestratorState) -> OrchestratorState | None:
+        """If the request is ambiguous, execute independent tasks, persist pending state, and pause."""
+        if self.clarification_repo is None:
+            return None
+        if not state.get("input_allowed", True):
+            return None
+        if state.get("cache_status") == "HIT":
+            return None
+
+        question = state.get("sanitized_question") or state.get("raw_question") or ""
+        if is_greeting_or_smalltalk(question):
+            return None
+
+        prior_state = state.get("prior_agent_state") or {}
+        prior_ids = list(prior_state.get("last_shipment_ids") or [])
+        need = detect_clarification_need(question, prior_shipment_ids=prior_ids)
+        if need is None:
+            return None
+
+        tenant_id = state["tenant_id"]
+        user_id = state["user_id"]
+        conv_id = state["conversation_id"]
+
+        # Independent Task 1: fetch tenant-scoped shipments to build dynamic selection options
+        tenant_shipments: list[dict[str, Any]] = []
+        try:
+            shp_res = self.shipment_tool.run(tenant_id=tenant_id)
+            tenant_shipments = list(shp_res.get("shipments") or [])
+        except Exception as exc:
+            logger.warning("Independent shipment list failed during clarification: %s", type(exc).__name__)
+
+        # Independent Task 2: if compliance/cold-chain was mentioned, retrieve SOPs immediately
+        rag_result: dict[str, Any] | None = None
+        citations: list[dict[str, Any]] = []
+        independent_traces: list[dict[str, Any]] = []
+        independent_summary = ""
+        if need.run_independent_compliance:
+            t_rag = time.perf_counter()
+            try:
+                rag_result = self.compliance_tool.run(query=question)
+                citations = list(rag_result.get("citations") or [])
+                independent_traces.append(
+                    {
+                        "tool_name": "compliance_rag_tool",
+                        "arguments": {"query": question},
+                        "status": "ok",
+                        "duration_ms": round((time.perf_counter() - t_rag) * 1000, 2),
+                        "summary": rag_result.get("summary", "Retrieved cold-chain compliance policies."),
+                        "is_mock": False,
+                    }
+                )
+                independent_summary = (
+                    "Relevant cold-chain compliance policies have already been loaded while "
+                    "waiting for your selection."
+                )
+            except Exception as exc:
+                logger.warning("Independent compliance retrieval failed: %s", type(exc).__name__)
+
+        fields = build_clarification_fields(need, tenant_shipments)
+        workflow_snapshot = {
+            "need_reason": need.reason,
+            "wants_weather": need.wants_weather,
+            "wants_advisories": need.wants_advisories,
+            "independent_rag_completed": rag_result is not None,
+            "rag_result": rag_result,
+            "citations": citations,
+            "tool_traces": independent_traces,
+            "tenant_shipments_index": {
+                str(s["shipment_id"]): str(s.get("destination_port") or "")
+                for s in tenant_shipments
+            },
+            "conversation_summary": state.get("conversation_summary", ""),
+            "prior_agent_state": prior_state,
+        }
+
+        stored = self.clarification_repo.create_pending(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            original_question=question,
+            prompt_title=need.title,
+            prompt_message=need.message,
+            fields=fields,
+            independent_summary=independent_summary,
+            workflow_state=workflow_snapshot,
+        )
+        prompt_dict = stored.to_prompt().model_dump(mode="json")
+
+        # Persist conversation turn so history reflects the clarification prompt
+        self.conversation_repo.append_message(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role="user",
+            content=question,
+            metadata={"request_id": state["request_id"]},
+        )
+        self.conversation_repo.append_message(
+            conversation_id=conv_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role="assistant",
+            content=need.message,
+            metadata={
+                "request_id": state["request_id"],
+                "clarification": prompt_dict,
+                "tool_calls": independent_traces,
+            },
+        )
+
+        paused_state: OrchestratorState = {
+            **state,
+            "final_answer": need.message,
+            "citations": citations,
+            "tool_traces": independent_traces,
+            "clarification": prompt_dict,
+            "mode": self.llm_gateway.effective_mode,
+            "persisted": True,
+        }
+        return paused_state
+
+    def _prepare_resumed_clarification_state(
+        self,
+        *,
+        clarification_id: str,
+        tenant_id: str,
+        user_id: str,
+        resume_req: ClarificationResumeRequest,
+    ) -> tuple[OrchestratorState, float, str]:
+        if self.clarification_repo is None:
+            raise RuntimeError("Clarification repository is not configured.")
+
+        t0 = time.perf_counter()
+        stored = self.clarification_repo.get(clarification_id, tenant_id, user_id)
+        if stored is None:
+            raise KeyError(f"Clarification '{clarification_id}' not found.")
+        if stored.status != "PENDING":
+            raise ClarificationStateError(
+                f"Clarification '{clarification_id}' has already been resolved (status={stored.status})."
+            )
+
+        request_id = f"req-{uuid.uuid4().hex[:10]}"
+        self._new_budget(request_id)
+        wf = stored.workflow_state or {}
+        responses = {} if resume_req.skipped else dict(resume_req.responses or {})
+
+        # Validate optional free-text input through input guardrails
+        extra_notes = str(responses.get("additional_notes") or "").strip()
+        input_allowed = True
+        input_flags: list[str] = []
+        refusal_message = ""
+        if extra_notes:
+            chk = check_input(extra_notes, tenant_id=tenant_id, has_prior_turns=True)
+            input_allowed = chk.allowed
+            input_flags = list(chk.flags)
+            refusal_message = chk.refusal_message
+            extra_notes = chk.sanitized_text
+
+        selected_shipment = str(responses.get("shipment_id") or "").strip()
+        selected_port = str(responses.get("port_name") or "").strip()
+        raw_checks = responses.get("include_checks") or []
+        include_checks = (
+            [str(c).strip().lower() for c in raw_checks]
+            if isinstance(raw_checks, list)
+            else []
+        )
+
+        # Build the enriched question combining original intent + user clarification
+        detail_parts: list[str] = []
+        if selected_shipment:
+            detail_parts.append(f"Shipment: {selected_shipment}")
+        if selected_port:
+            detail_parts.append(f"Port: {selected_port}")
+        if include_checks:
+            detail_parts.append(f"Checks: {', '.join(include_checks)}")
+        if extra_notes:
+            detail_parts.append(f"Notes: {extra_notes}")
+        if resume_req.skipped:
+            detail_parts.append("Proceed with default scope (skipped optional details).")
+
+        enriched_question = (
+            f"{stored.original_question} ({'; '.join(detail_parts)})"
+            if detail_parts
+            else stored.original_question
+        )
+
+        # Construct ONLY dependent tasks; skip independent compliance task if already completed!
+        planned_tools: list[dict[str, Any]] = []
+        need_reason = str(wf.get("need_reason") or "")
+        shp_port_map: dict[str, str] = dict(wf.get("tenant_shipments_index") or {})
+
+        if selected_shipment:
+            planned_tools.append(
+                {"tool": "shipment_tool", "args": {"shipment_id": selected_shipment}}
+            )
+            if not selected_port:
+                selected_port = shp_port_map.get(selected_shipment, "")
+        elif need_reason == "missing_shipment":
+            # User skipped shipment selection: check active alerts / delayed shipments
+            planned_tools.append(
+                {"tool": "shipment_tool", "args": {"cold_chain_alert_only": True}}
+            )
+
+        wants_weather = ("weather" in include_checks) or bool(selected_port and need_reason == "missing_port") or (
+            resume_req.skipped and bool(wf.get("wants_weather"))
+        )
+        if wants_weather:
+            port_target = selected_port or "Rotterdam"
+            planned_tools.append(
+                {"tool": "weather_tool", "args": {"location": port_target}}
+            )
+
+        wants_advisories = ("advisories" in include_checks) or (
+            resume_req.skipped and bool(wf.get("wants_advisories"))
+        )
+        if wants_advisories:
+            adv_query = f"{selected_port or 'maritime'} dairy reefer port congestion advisory"
+            planned_tools.append(
+                {"tool": "web_search_tool", "args": {"query": adv_query}}
+            )
+
+        already_ran_rag = bool(wf.get("independent_rag_completed"))
+        wants_compliance = ("compliance" in include_checks) and not already_ran_rag
+        if wants_compliance:
+            planned_tools.append(
+                {"tool": "compliance_rag_tool", "args": {"query": enriched_question}}
+            )
+
+        resumed_state: OrchestratorState = {
+            "request_id": request_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "conversation_id": stored.conversation_id,
+            "raw_question": enriched_question,
+            "sanitized_question": enriched_question,
+            "bypass_cache": True,
+            "has_prior_turns": True,
+            "conversation_summary": str(wf.get("conversation_summary") or ""),
+            "prior_agent_state": dict(wf.get("prior_agent_state") or {}),
+            "input_allowed": input_allowed,
+            "input_flags": input_flags,
+            "refusal_message": refusal_message,
+            "cache_status": "BYPASS_CONTEXTUAL",
+            "planned_tools": planned_tools,
+            "next_tool_index": 0,
+            "step_count": 0,
+            "tool_traces": list(wf.get("tool_traces") or []),
+            "tool_errors": [],
+            "shipment_results": [],
+            "referenced_shipment_ids": [selected_shipment] if selected_shipment else [],
+            "rag_result": wf.get("rag_result"),
+            "citations": list(wf.get("citations") or []),
+            "weather_results": [],
+            "web_results": [],
+            "started_at": t0,
+            "hitl_recorded": False,
+            "persisted": False,
+            "mode": self.llm_gateway.effective_mode,
+        }
+        resolved_status = "SKIPPED" if resume_req.skipped else "RESUMED"
+        self.clarification_repo.mark_resolved(
+            clarification_id=clarification_id,
+            status=resolved_status,
+            user_response={"skipped": resume_req.skipped, "responses": responses},
+        )
+        return resumed_state, t0, resolved_status
+
+    def resume_clarification(
+        self,
+        *,
+        clarification_id: str,
+        tenant_id: str,
+        user_id: str,
+        resume_req: ClarificationResumeRequest,
+    ) -> ChatResponse:
+        """Resume a paused clarification workflow (non-streaming JSON)."""
+        state, t0, _ = self._prepare_resumed_clarification_state(
+            clarification_id=clarification_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            resume_req=resume_req,
+        )
+        request_id = state["request_id"]
+        try:
+            if not state.get("input_allowed", True):
+                state["final_answer"] = state.get("refusal_message") or "Request blocked by guardrails."
+                self._node_persist_and_cache(state)
+                return self._build_chat_response(state, t0)
+
+            while self._route_after_tool_step(state) == "more_tools":
+                upd = self._node_execute_tool_step(state)
+                state.update(upd)
+
+            state.update(self._node_synthesize(state))
+            state.update(self._node_hitl_assess(state))
+            state.update(self._node_guardrail_out(state))
+            self._node_persist_and_cache(state)
+            return self._build_chat_response(state, t0)
+        finally:
+            self._active_budgets.pop(request_id, None)
+
+    def resume_clarification_stream(
+        self,
+        *,
+        clarification_id: str,
+        tenant_id: str,
+        user_id: str,
+        resume_req: ClarificationResumeRequest,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Resume a paused clarification workflow with genuine SSE token streaming."""
+        state, t0, _ = self._prepare_resumed_clarification_state(
+            clarification_id=clarification_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            resume_req=resume_req,
+        )
+        request_id = state["request_id"]
+        try:
+            if not state.get("input_allowed", True):
+                state["final_answer"] = state.get("refusal_message") or "Request blocked by guardrails."
+                self._node_persist_and_cache(state)
+                resp = self._build_chat_response(state, t0)
+                yield ("chunk", {"delta": resp.answer, "stream_source": "guardrail_refusal"})
+                yield ("complete", resp.model_dump(mode="json"))
+                return
+
+            yield ("status", {"stage": "resuming", "message": "Running dependent tasks..."})
+            while self._route_after_tool_step(state) == "more_tools":
+                upd = self._node_execute_tool_step(state)
+                state.update(upd)
+
+            rag = state.get("rag_result")
+            citations = rag.get("citations", []) if rag else list(state.get("citations") or [])
+            state["citations"] = citations
+            yield (
+                "tool_trace",
+                {
+                    "cache_status": state.get("cache_status", "BYPASS_CONTEXTUAL"),
+                    "tool_calls": state.get("tool_traces") or [],
+                    "citations": citations,
+                },
+            )
+
+            tool_context = self._build_tool_context(state)
+            accumulated_parts: list[str] = []
+            streamed_from_model = False
+
+            if self.llm_gateway.is_llm_enabled:
+                try:
+                    for token in self.llm_gateway.stream_synthesize_with_llm(
+                        question=state["sanitized_question"],
+                        conversation_summary=state.get("conversation_summary", ""),
+                        tool_context=tool_context,
+                    ):
+                        streamed_from_model = True
+                        accumulated_parts.append(token)
+                        safe_piece, _ = redact_pii(token)
+                        yield ("chunk", {"delta": safe_piece, "stream_source": "model"})
+                except Exception as exc:
+                    logger.warning(
+                        "Resumed streaming LLM synthesis failed (%s); falling back.",
+                        type(exc).__name__,
+                    )
+                    accumulated_parts = []
+                    streamed_from_model = False
+
+            if streamed_from_model and "".join(accumulated_parts).strip():
+                state["draft_answer"] = "".join(accumulated_parts).strip()
+                state["llm_degraded"] = False
+            else:
+                fallback_answer = self._build_structured_demo_answer(state)
+                if self.llm_gateway.is_llm_enabled:
+                    state["llm_degraded"] = True
+                    fallback_answer = f"{LLM_UNAVAILABLE_NOTICE}\n\n{fallback_answer}"
+                state["draft_answer"] = fallback_answer
+                words = fallback_answer.split(" ")
+                for i in range(0, len(words), 5):
+                    piece = " ".join(words[i : i + 5]) + (" " if i + 5 < len(words) else "")
+                    yield ("chunk", {"delta": piece, "stream_source": "demo_incremental"})
+                    time.sleep(0.015)
+
+            state.update(self._node_hitl_assess(state))
+            state.update(self._node_guardrail_out(state))
+            self._node_persist_and_cache(state)
+            resp = self._build_chat_response(state, t0)
+            yield ("complete", resp.model_dump(mode="json"))
+        finally:
+            self._active_budgets.pop(request_id, None)
 
     # ------------------------------------------------------------------
     # Public non-streaming entry point (with single-flight cache protection & durable checkpoints)
@@ -1478,6 +1886,13 @@ class RouteWiseOrchestrator:
                         "conversation_id": conv_id,
                     },
                 ):
+                    # Check if input is valid and requires asynchronous clarification before full planning
+                    pre_guard = self._node_guardrail_in(initial_state)
+                    pre_state: OrchestratorState = {**initial_state, **pre_guard}
+                    paused = self._try_pause_for_clarification(pre_state)
+                    if paused is not None:
+                        return self._build_chat_response(paused, t0)
+
                     if request.bypass_cache or initial_state.get("has_prior_turns"):
                         final_state = self._graph.invoke(initial_state, config=graph_config)
                     else:
@@ -1550,6 +1965,16 @@ class RouteWiseOrchestrator:
                 run_type="chain",
                 metadata={"request_id": request_id, "tenant_id": tenant_id, "conversation_id": conv_id},
             ):
+                # Check if input is valid and requires asynchronous clarification before full planning
+                pre_guard = self._node_guardrail_in(initial_state)
+                pre_state: OrchestratorState = {**initial_state, **pre_guard}
+                paused = self._try_pause_for_clarification(pre_state)
+                if paused is not None:
+                    resp = self._build_chat_response(paused, t0)
+                    yield ("clarification", paused["clarification"] or {})
+                    yield ("complete", resp.model_dump(mode="json"))
+                    return
+
                 state: OrchestratorState = self._prep_graph.invoke(
                     initial_state,
                     config={

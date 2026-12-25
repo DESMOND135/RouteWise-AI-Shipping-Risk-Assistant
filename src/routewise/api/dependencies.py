@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from routewise.agent.checkpointer import CheckpointerManager
+from routewise.agent.clarification import ClarificationRepository
 from routewise.agent.orchestrator import RouteWiseOrchestrator
 from routewise.agent.resilience import CircuitBreakerRegistry
 from routewise.api.traffic import TrafficController
@@ -59,6 +60,7 @@ class AppContainer:
     traffic_controller: TrafficController
     pdf_qa_repo: PdfQaRepository
     pdf_qa_processor: PdfQaProcessor
+    clarification_repo: ClarificationRepository
 
 
 def build_container(settings: Settings | None = None, auto_bootstrap: bool = True) -> AppContainer:
@@ -136,6 +138,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         circuit_breaker=circuit_breakers.get("llm_gateway"),
     )
 
+    clarification_repo = ClarificationRepository(db=db)
     orchestrator = RouteWiseOrchestrator(
         settings=cfg,
         shipment_tool=ShipmentTool(shipment_repo),
@@ -149,6 +152,7 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         event_logger=event_logger,
         checkpointer=checkpointer,
         circuit_breakers=circuit_breakers,
+        clarification_repo=clarification_repo,
     )
 
     metrics_pusher = GrafanaCloudMetricsPusher(cfg)
@@ -180,4 +184,5 @@ def build_container(settings: Settings | None = None, auto_bootstrap: bool = Tru
         traffic_controller=traffic_controller,
         pdf_qa_repo=pdf_qa_repo,
         pdf_qa_processor=pdf_qa_processor,
+        clarification_repo=clarification_repo,
     )

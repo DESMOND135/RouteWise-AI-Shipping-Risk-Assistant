@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from routewise import __version__
+from routewise.agent.clarification import ClarificationAccessError, ClarificationStateError
 from routewise.api.dependencies import AppContainer, build_container
 from routewise.api.traffic import LoadShedError
 from routewise.auth.local_auth import (
@@ -54,6 +55,8 @@ from routewise.schemas import (
     AuthUserResponse,
     ChatRequest,
     ChatResponse,
+    ClarificationPrompt,
+    ClarificationResumeRequest,
     ComponentHealth,
     ConversationDetail,
     ConversationListItem,
@@ -663,6 +666,134 @@ def create_app(settings: Settings | None = None, auto_bootstrap: bool = True) ->
 
         return StreamingResponse(
             event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------
+    # Asynchronous Clarification Endpoints (Pause/Resume without holding semaphore)
+    # ------------------------------------------------------------------
+    @app.get(
+        "/api/v1/chat/clarifications/{clarification_id}",
+        response_model=ClarificationPrompt,
+        tags=["chat"],
+    )
+    async def get_clarification(clarification_id: str, request: Request) -> ClarificationPrompt:
+        """Fetch a pending clarification prompt (strictly owner-scoped; 403 on cross-user)."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        c_id = validate_identifier(clarification_id, "clarification_id")
+        try:
+            stored = await asyncio.to_thread(c.clarification_repo.get, c_id, t_id, u_id)
+        except ClarificationAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Clarification not found.")
+        return stored.to_prompt()
+
+    @app.post(
+        "/api/v1/chat/clarifications/{clarification_id}/resume",
+        response_model=ChatResponse,
+        tags=["chat"],
+    )
+    async def resume_clarification(
+        clarification_id: str,
+        payload: ClarificationResumeRequest,
+        request: Request,
+    ) -> ChatResponse:
+        """Resume a paused clarification workflow (acquires a fresh concurrency slot only during resume)."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        c_id = validate_identifier(clarification_id, "clarification_id")
+        try:
+            async with c.traffic_controller.admit("/api/v1/chat/clarifications/resume"):
+                resp = await asyncio.to_thread(
+                    c.orchestrator.resume_clarification,
+                    clarification_id=c_id,
+                    tenant_id=t_id,
+                    user_id=u_id,
+                    resume_req=payload,
+                )
+            c.metrics_pusher.nudge()
+            return resp
+        except LoadShedError as exc:
+            record_load_shed(exc.reason)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ClarificationAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Clarification not found.") from exc
+        except ClarificationStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/v1/chat/clarifications/{clarification_id}/resume/stream",
+        tags=["chat"],
+    )
+    async def resume_clarification_stream(
+        clarification_id: str,
+        payload: ClarificationResumeRequest,
+        request: Request,
+    ) -> StreamingResponse:
+        """Resume a paused clarification workflow with genuine SSE token streaming."""
+        c = _container(request)
+        t_id, u_id = _require_verified_session(request)
+        c_id = validate_identifier(clarification_id, "clarification_id")
+
+        try:
+            stored = await asyncio.to_thread(c.clarification_repo.get, c_id, t_id, u_id)
+        except ClarificationAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Clarification not found.")
+        if stored.status != "PENDING":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Clarification '{c_id}' has already been resolved (status={stored.status}).",
+            )
+
+        async def resume_event_generator() -> AsyncIterator[str]:
+            async with c.traffic_controller.admit("/api/v1/chat/clarifications/resume/stream"):
+                loop = asyncio.get_running_loop()
+                queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+
+                def _producer() -> None:
+                    try:
+                        for event_name, data in c.orchestrator.resume_clarification_stream(
+                            clarification_id=c_id,
+                            tenant_id=t_id,
+                            user_id=u_id,
+                            resume_req=payload,
+                        ):
+                            loop.call_soon_threadsafe(queue.put_nowait, (event_name, data))
+                    except Exception as exc:
+                        err_name = type(exc).__name__
+                        logger.error(
+                            "Resumed streaming clarification failed (%s)",
+                            err_name,
+                            extra={"event": "clarification_stream_error", "error_type": err_name},
+                        )
+                        loop.call_soon_threadsafe(
+                            queue.put_nowait,
+                            ("error", {"detail": "Unable to complete resumed request safely."}),
+                        )
+                    finally:
+                        c.metrics_pusher.nudge()
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+                producer_task = loop.run_in_executor(None, _producer)
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        event_name, data = item
+                        yield _sse_event(event_name, data)
+                finally:
+                    await producer_task
+
+        return StreamingResponse(
+            resume_event_generator(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

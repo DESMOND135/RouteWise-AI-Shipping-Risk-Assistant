@@ -120,8 +120,13 @@ def _post_json(
         return resp.status_code, body
 
 
-def _stream_chat(payload: dict[str, Any], placeholder, token: str) -> dict[str, Any] | None:
-    """Consume live Server-Sent Events from POST /api/v1/chat/stream and render tokens gradually."""
+def _stream_chat(
+    payload: dict[str, Any],
+    placeholder,
+    token: str,
+    path: str = "/api/v1/chat/stream",
+) -> dict[str, Any] | None:
+    """Consume live Server-Sent Events from chat or clarification-resume streaming endpoints."""
     accumulated = ""
     final_data: dict[str, Any] | None = None
     current_event = "message"
@@ -129,7 +134,7 @@ def _stream_chat(payload: dict[str, Any], placeholder, token: str) -> dict[str, 
     with httpx.Client(timeout=90.0) as client:
         with client.stream(
             "POST",
-            f"{API_BASE_URL}/api/v1/chat/stream",
+            f"{API_BASE_URL}{path}",
             json=payload,
             headers=_auth_headers(token),
         ) as resp:
@@ -834,6 +839,137 @@ def _validate_client_pdf_limits(uploaded_files: list[Any]) -> str | None:
     return None
 
 
+def _render_clarification_card(
+    clarification: dict[str, Any],
+    session_token: str,
+    use_streaming: bool,
+    msg_idx: int,
+) -> None:
+    """Render an interactive asynchronous clarification card directly inside the chat."""
+    cid = str(clarification.get("clarification_id") or "")
+    status = str(clarification.get("status") or "PENDING").upper()
+    title = str(clarification.get("title") or "Additional details")
+    message = str(clarification.get("message") or "")
+    ind_summary = str(clarification.get("independent_summary") or "")
+
+    st.markdown(f"**{title}**")
+    if message:
+        st.markdown(message)
+    if ind_summary:
+        st.caption(ind_summary)
+
+    if status != "PENDING" or not cid:
+        st.caption("Details submitted." if status == "RESUMED" else "Optional details skipped.")
+        return
+
+    fields = clarification.get("fields") or []
+    collected: dict[str, Any] = {}
+
+    with st.container(border=True):
+        for field in fields:
+            fid = str(field.get("field_id") or "")
+            flabel = str(field.get("label") or fid)
+            ftype = str(field.get("field_type") or "text")
+            options = field.get("options") or []
+            default_val = field.get("default")
+
+            if ftype == "single_select" and options:
+                opt_values = [str(o["value"]) for o in options]
+                opt_labels = {str(o["value"]): str(o["label"]) for o in options}
+                default_idx = opt_values.index(str(default_val)) if str(default_val) in opt_values else 0
+                choice = st.radio(
+                    flabel,
+                    options=opt_values,
+                    index=default_idx,
+                    format_func=lambda v, m=opt_labels: m.get(v, v),
+                    key=f"clar_{cid}_{fid}_{msg_idx}",
+                )
+                collected[fid] = choice
+            elif ftype == "multi_select" and options:
+                st.markdown(f"**{flabel}**")
+                defaults = set(default_val or []) if isinstance(default_val, list) else set()
+                selected_list: list[str] = []
+                for opt in options:
+                    oval = str(opt["value"])
+                    olabel = str(opt["label"])
+                    if st.checkbox(
+                        olabel,
+                        value=(oval in defaults),
+                        key=f"clar_{cid}_{fid}_{oval}_{msg_idx}",
+                    ):
+                        selected_list.append(oval)
+                collected[fid] = selected_list
+            else:
+                text_val = st.text_input(
+                    flabel,
+                    value=str(default_val or ""),
+                    placeholder=str(field.get("placeholder") or ""),
+                    key=f"clar_{cid}_{fid}_{msg_idx}",
+                )
+                collected[fid] = text_val
+
+        col_submit, col_skip = st.columns([1, 1])
+        submit_clicked = col_submit.button(
+            "Continue",
+            type="primary",
+            use_container_width=True,
+            key=f"clar_submit_{cid}_{msg_idx}",
+        )
+        skip_clicked = (
+            col_skip.button(
+                str(clarification.get("skip_label") or "Skip"),
+                use_container_width=True,
+                key=f"clar_skip_{cid}_{msg_idx}",
+            )
+            if clarification.get("allow_skip", True)
+            else False
+        )
+
+    if submit_clicked or skip_clicked:
+        skipped = bool(skip_clicked)
+        resume_payload = {
+            "responses": {} if skipped else collected,
+            "skipped": skipped,
+            "bypass_cache": False,
+        }
+        placeholder = st.empty()
+        resumed_data: dict[str, Any] | None = None
+        try:
+            if use_streaming:
+                resumed_data = _stream_chat(
+                    resume_payload,
+                    placeholder,
+                    token=session_token,
+                    path=f"/api/v1/chat/clarifications/{cid}/resume/stream",
+                )
+            else:
+                placeholder.markdown("*Continuing your request...*")
+                code, body = _post_json(
+                    f"/api/v1/chat/clarifications/{cid}/resume",
+                    resume_payload,
+                    token=session_token,
+                )
+                if code == 200:
+                    resumed_data = body
+                    placeholder.markdown(body.get("answer", ""))
+                else:
+                    placeholder.error(body.get("detail", f"Could not resume request (HTTP {code})."))
+        except Exception:
+            placeholder.error("Unable to resume your request right now. Please try again.")
+
+        if resumed_data:
+            # Mark this clarification card resolved and append the resumed answer
+            clarification["status"] = "SKIPPED" if skipped else "RESUMED"
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": resumed_data.get("answer", ""),
+                    "meta": resumed_data,
+                }
+            )
+            st.rerun()
+
+
 def _render_chat_panel(
     tenant_id: str,
     username: str,
@@ -854,6 +990,13 @@ def _render_chat_panel(
                         meta["pdf_runs"],
                         session_token=session_token,
                         msg_key=f"{tenant_id}_{username}_{idx}",
+                    )
+                elif meta.get("clarification"):
+                    _render_clarification_card(
+                        meta["clarification"],
+                        session_token=session_token,
+                        use_streaming=use_streaming,
+                        msg_idx=idx,
                     )
                 elif meta.get("pdf_error"):
                     st.error(msg["content"])
@@ -1003,6 +1146,16 @@ def _render_chat_panel(
             if response_data and still_same_session:
                 st.session_state.conversation_id = response_data["conversation_id"]
                 st.session_state.user_active_conv[req_owner] = response_data["conversation_id"]
+                if response_data.get("clarification"):
+                    placeholder.empty()
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": response_data["answer"],
+                            "meta": response_data,
+                        }
+                    )
+                    st.rerun()
                 hitl = response_data.get("hitl") or {}
                 if hitl.get("requires_review") and hitl.get("status") == "PENDING_REVIEW":
                     placeholder.empty()
