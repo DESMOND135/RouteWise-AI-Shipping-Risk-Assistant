@@ -1506,12 +1506,15 @@ class RouteWiseOrchestrator:
         if need.run_independent_compliance:
             t_rag = time.perf_counter()
             try:
-                rag_result = self.compliance_tool.run(query=question)
+                rag_query = (
+                    f"{question} maritime dairy cold-chain storage temperature compliance SOP"
+                )
+                rag_result = self.compliance_tool.run(query=rag_query)
                 citations = list(rag_result.get("citations") or [])
                 independent_traces.append(
                     {
                         "tool_name": "compliance_rag_tool",
-                        "arguments": {"query": question},
+                        "arguments": {"query": rag_query},
                         "status": "ok",
                         "duration_ms": round((time.perf_counter() - t_rag) * 1000, 2),
                         "summary": rag_result.get("summary", "Retrieved cold-chain compliance policies."),
