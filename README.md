@@ -87,7 +87,7 @@ Copy `.env.example` to `.env` (never commit `.env` or secrets). Key settings:
   - `PDF_UPLOAD_MAX_TOTAL_MB=100` (max 100 MB per upload)
   - `PDF_UPLOAD_MAX_PAGES=100` (max 100 pages per PDF)
   - `PDF_QA_MAX_QUESTIONS=100`, `PDF_QA_MAX_CONCURRENCY=3`, `PDF_QA_ENABLE_OCR_FALLBACK=true`
-- **File Protection (`.gitignore`):** Excludes `.env`, `local_credentials/`, `.routewise_local/`, `reference/`, `uploads/`, `generated_reports/`, `routewise_qa_report_*.pdf`, `benchmark_results/`, and `logs/*` (keeping only `logs/README.md`, `logs/routewise.log.example`, and `data/compliance_docs/*.pdf`).
+- **File Protection (`.gitignore`):** Excludes `.env`, `local_credentials/`, `.routewise_local/`, `reference/`, `uploads/`, `generated_reports/`, `routewise_qa_report_*.pdf`, `benchmark_results/`, `performance_results/`, and `logs/*` (keeping only `logs/README.md`, `logs/routewise.log.example`, and `data/compliance_docs/*.pdf`).
 
 ---
 
@@ -120,6 +120,11 @@ python -m eval.run_eval --fail-under-extraction-f1 0.90 --fail-under-rag-pass 0.
 - **PDF Q&A Load & Real-LLM Checks:**
   - Mock-LLM Locust with PDF upload + ReportLab download (15 VUs, 15s, local SQLite): `152` reqs, `0` fails (`0.0%`), `10/10` uploads (`p50=1600ms`), `10/10` PDF downloads (`p50=480ms`).
   - Controlled real-LLM PDF Q&A (Groq `openai/gpt-oss-120b`, 2-question PDF): `HTTP 200` in `1145 ms`, `4` grounded citations on Q1, prompt-injection/delete blocked pre-LLM on Q2 (`91 ms`), `4,873`-byte PDF report generated.
+- **Interactive Locust Web UI Load & Stress Testing (`tests/load/locustfile.py`):**
+  - Run locally against a controlled backend (`locust -f tests/load/locustfile.py --host http://127.0.0.1:8009 --web-port 8089`) and open `http://localhost:8089`. Generated CSVs and screenshots are saved locally under gitignored `performance_results/`.
+  - Local 2-worker SQLite load test (100 VUs, mock LLM): `5,268` reqs, `0` unexpected fails (`0.0%`), `19.72` RPS, `1,862` chat `200`s, `702` cleanly load-shed `503`s (`max_concurrent=24`, `max_queue=48`).
+  - Local 2-worker SQLite stress ramp (`50 → 100 → 200 → 300` VUs, mock LLM): `1,938` reqs, peak `~25.6` RPS, `41.1%` chat load-shed `503`s, `p95=38,000ms`, `1` unexpected fail (`0.05%`) at 300 VUs.
+  - Controlled real-LLM Locust test (3 VUs, 15s, Groq `openai/gpt-oss-120b`): `42` reqs, `0` fails (`0.0%`), `3.11` RPS, chat `p50=180ms` (cached) / `p95=2,000ms` / `p99=4,967ms`.
 
 ### CI/CD & Gated Render Deployment
 
